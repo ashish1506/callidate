@@ -24,8 +24,9 @@ documents under `Docs index` below are normative.
 ## Quick start (3 commands)
 
 > Prerequisites: macOS, [OrbStack](https://orbstack.dev/) (or Docker Desktop),
-> [Ollama](https://ollama.com/), `make`, `git`. Detailed setup lives in the
-> RUNBOOK (see Docs index).
+> [Ollama](https://ollama.com/), [`pre-commit`](https://pre-commit.com/) (≥ 4.0),
+> [`gitleaks`](https://gitleaks.io/), Node 22+ with Corepack, `make`, `git`.
+> Detailed setup lives in the RUNBOOK (see Docs index).
 
 ```bash
 cp .env.dev .env.dev.local      # 1. fill in SARVAM_API_KEY + LIVEKIT secrets
@@ -35,6 +36,18 @@ open http://localhost:3000       # 3. pick a scenario, start talking
 
 `make help` lists every workspace target. `make verify-phase-0` (and the other
 `verify-phase-*` targets) runs the gate check for that phase.
+
+### One-time developer setup
+
+Install the git hooks (lint, format, secrets, commitlint) once per clone:
+
+```bash
+pre-commit install --install-hooks
+```
+
+The hook config (`.pre-commit-config.yaml`) declares both `pre-commit` and
+`commit-msg` install types, so a single `pre-commit install` wires every hook.
+Run `pre-commit run --all-files` to lint the whole tree on demand.
 
 ---
 

@@ -1,0 +1,94 @@
+# =============================================================================
+# Callidate — pre-commit hooks (Phase 0.2 / BIBLE §C.4)
+#
+# Hook-types installed by `pre-commit install`: both pre-commit (runs at
+# `git commit`) and commit-msg (commitlint). Tool versions are pinned; bump
+# requires touching this file deliberately.
+#
+# Quick start:
+#   pre-commit install --install-hooks
+# (No --hook-type flags needed — see default_install_hook_types below.)
+# =============================================================================
+
+minimum_pre_commit_version: "4.0.0"
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+
+repos:
+  # ---------------------------------------------------------------------------
+  # Generic hygiene (pre-commit-hooks)
+  # ---------------------------------------------------------------------------
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: ["--markdown-linebreak-ext=md"]
+      - id: check-yaml
+        args: ["--allow-multiple-documents"]
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+
+  # ---------------------------------------------------------------------------
+  # Python — ruff (lint + format) and mypy. Scope = agent/.
+  # ---------------------------------------------------------------------------
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        name: ruff check (agent)
+        files: ^agent/.*\.py$
+      - id: ruff-format
+        name: ruff format (agent)
+        files: ^agent/.*\.py$
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.13.0
+    hooks:
+      - id: mypy
+        name: mypy (agent)
+        files: ^agent/.*\.py$
+        exclude: ^agent/(migrations|tests|scripts)/
+        additional_dependencies: []
+        args: ["--config-file=pyproject.toml"]
+
+  # ---------------------------------------------------------------------------
+  # Secrets scanning — gitleaks. System-installed binary handles ad-hoc
+  # detect-mode scans; this hook runs `protect --staged` at commit time.
+  # ---------------------------------------------------------------------------
+  - repo: https://github.com/zricethezav/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+        args: ["--no-banner"]
+
+  # ---------------------------------------------------------------------------
+  # Web — eslint + prettier as local hooks (require `pnpm install` in web/
+  # before they can actually execute; auto-skipped while web/ is empty).
+  # commitlint runs in the commit-msg stage and bootstraps via `npx --yes`.
+  # ---------------------------------------------------------------------------
+  - repo: local
+    hooks:
+      - id: eslint
+        name: eslint (web)
+        language: system
+        entry: bash -c 'cd web && pnpm exec eslint "$@"' --
+        files: ^web/.*\.(ts|tsx|js|jsx|cjs|mjs)$
+        exclude: ^web/\.[^/]+$
+        pass_filenames: true
+
+      - id: prettier
+        name: prettier (web)
+        language: system
+        entry: bash -c 'cd web && pnpm exec prettier --check "$@"' --
+        files: ^web/.*\.(ts|tsx|js|jsx|cjs|mjs|json|css|md)$
+        exclude: ^web/\.[^/]+$
+        pass_filenames: true
+
+      - id: commitlint
+        name: commitlint
+        language: system
+        stages: [commit-msg]
+        entry: scripts/hooks/commitlint-run.sh
+        pass_filenames: true

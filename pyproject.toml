@@ -1,20 +1,78 @@
 # =============================================================================
 # Callidate — top-level pyproject.toml (workspace root).
-# This file holds shared tool configuration (ruff, mypy, pytest) so individual
-# Python projects (currently `agent/`) inherit consistent linting rules.
+# Shared tool configuration (ruff, mypy) so individual Python projects
+# (currently `agent/`) inherit consistent linting rules.
 #
-# Phase 0.1: placeholder only — concrete shared-tool configs land in Phase 0.2.
+# Phase 0.2: full ruff + mypy config landed.
 # Authoritative per-package metadata lives in `agent/pyproject.toml`.
-# BIBLE refs: §E (repo layout), §F.0.2 (code-quality scaffolding).
+# BIBLE refs: §C.4 (security baseline incl. lint), §C.7 (testing), §E.
 # =============================================================================
 
 # Intentionally minimal. Do NOT add `[project]` here — this workspace root is
 # not a publishable package; only `agent/` is.
 
+# -----------------------------------------------------------------------------
+# Ruff — lint + format.
+#   selected rules:
+#     E,W   pycodestyle errors/warnings
+#     F     pyflakes
+#     I     isort (import ordering)
+#     UP    pyupgrade (modernize 3.13+ syntax)
+#     B     flake8-bugbear (likely bugs)
+#     SIM   flake8-simplify
+#     BLE   flake8-blind-except (no bare `except:` — BIBLE §C.2)
+# -----------------------------------------------------------------------------
 [tool.ruff]
-# Placeholder — full ruff config (target-version, line-length, lint.select,
-# lint.ignore, per-file-ignores) is added in Phase 0.2.
+line-length = 100
+target-version = "py313"
+extend-exclude = [
+  ".venv",
+  "**/migrations/versions",  # alembic-generated stubs
+  "**/.mypy_cache",
+  "**/.ruff_cache",
+]
 
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "BLE"]
+ignore = [
+  "E501",  # line-length: ruff-format owns this
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests can use bare asserts, longer lines, and untyped fixtures.
+"agent/tests/**/*.py" = ["E501", "BLE001", "B011"]
+# Alembic migration scaffolding allows un-annotated upgrade/downgrade.
+"agent/migrations/**/*.py" = ["UP", "B", "SIM"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+# -----------------------------------------------------------------------------
+# Mypy — type checker. Strict-mode is opt-in per BIBLE §C.7; for Phase 0.2 we
+# require typed defs and warn on Any returns. Strict toggle lands in Phase 2.2
+# once agent/app/ has real modules.
+# -----------------------------------------------------------------------------
 [tool.mypy]
-# Placeholder — full mypy config (strict, plugins, exclude) is added in
-# Phase 0.2.
+python_version = "3.13"
+strict = false
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+show_error_codes = true
+pretty = true
+files = ["agent"]
+exclude = [
+  "^agent/migrations/",
+  "^agent/tests/",
+  "^agent/scripts/",
+]
+
+[[tool.mypy.overrides]]
+# Tests are pytest-flavored; untyped fixtures are normal.
+module = "agent.tests.*"
+disallow_untyped_defs = false
+warn_return_any = false
