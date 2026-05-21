@@ -1,0 +1,9 @@
+# LICENSE
+
+TODO: Choose and commit a license before the first external distribution.
+
+Default candidate: MIT (recommended for internal-only v1-local; revisit before
+Phase 9 / v1-production launch). Replace this placeholder with the full
+license text once the choice is ratified via an ADR.
+
+BIBLE ref: Phase 0.1 ("LICENSE placeholder").

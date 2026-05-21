@@ -1,0 +1,20 @@
+# =============================================================================
+# Callidate — top-level pyproject.toml (workspace root).
+# This file holds shared tool configuration (ruff, mypy, pytest) so individual
+# Python projects (currently `agent/`) inherit consistent linting rules.
+#
+# Phase 0.1: placeholder only — concrete shared-tool configs land in Phase 0.2.
+# Authoritative per-package metadata lives in `agent/pyproject.toml`.
+# BIBLE refs: §E (repo layout), §F.0.2 (code-quality scaffolding).
+# =============================================================================
+
+# Intentionally minimal. Do NOT add `[project]` here — this workspace root is
+# not a publishable package; only `agent/` is.
+
+[tool.ruff]
+# Placeholder — full ruff config (target-version, line-length, lint.select,
+# lint.ignore, per-file-ignores) is added in Phase 0.2.
+
+[tool.mypy]
+# Placeholder — full mypy config (strict, plugins, exclude) is added in
+# Phase 0.2.

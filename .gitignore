@@ -1,0 +1,147 @@
+# =============================================================================
+# Callidate .gitignore
+# Covers: Python, Node, macOS, IDEs, env files, build artifacts, Docker volumes.
+# Source-of-truth references: BIBLE §E (repo layout), Phase 0.1 / 0.3.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Python (agent/)
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+*.so
+.Python
+
+# Virtualenvs
+.venv/
+venv/
+env/
+.envrc
+
+# Caches (ruff, mypy, pytest, coverage)
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.dmypy.json
+.pyre/
+.pytype/
+
+# Build / dist
+build/
+dist/
+*.egg-info/
+*.egg
+pip-wheel-metadata/
+
+# Coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+nosetests.xml
+
+# Notebooks
+.ipynb_checkpoints/
+
+# uv / pip
+pip-log.txt
+pip-delete-this-directory.txt
+
+# -----------------------------------------------------------------------------
+# Node / Next.js (web/)
+# -----------------------------------------------------------------------------
+node_modules/
+.pnp.*
+.yarn/cache
+.yarn/install-state.gz
+.yarn/build-state.yml
+.yarn/unplugged
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+
+# Build / dist
+dist/
+build/
+.turbo/
+.swc/
+
+# Testing
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+
+# -----------------------------------------------------------------------------
+# macOS
+# -----------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# -----------------------------------------------------------------------------
+# IDEs / editors
+# -----------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.fleet/
+*.iml
+
+# -----------------------------------------------------------------------------
+# Env files (BIBLE §C.3 — `.env`, `.env.dev`, `.env.example` are committed.
+#                          `.env*.local` and `*.local.env` are gitignored.)
+# -----------------------------------------------------------------------------
+.env*.local
+*.local.env
+.env.dev.local
+.env.prod.local
+
+# Secrets / keys (defense-in-depth alongside gitleaks)
+*.pem
+*.key
+*.p12
+secrets.yaml
+secrets.yml
+
+# -----------------------------------------------------------------------------
+# Logs
+# -----------------------------------------------------------------------------
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# -----------------------------------------------------------------------------
+# Docker compose volumes (BIBLE §B / §E — bound under infra/compose/)
+# -----------------------------------------------------------------------------
+postgres_data/
+minio_data/
+livekit_data/
+ollama_data/
+infra/compose/postgres_data/
+infra/compose/minio_data/
+infra/compose/livekit_data/
+
+# -----------------------------------------------------------------------------
+# Local tooling state
+# -----------------------------------------------------------------------------
+.direnv/
+.tool-versions.local
+
+# Claude Code per-developer settings (team settings.json may be committed later)
+.claude/settings.local.json

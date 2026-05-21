@@ -1,0 +1,16 @@
+{
+  "name": "callidate-workspace",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Callidate workspace root — placeholder. Web app lives in web/. See BIBLE.md §E.",
+  "engines": {
+    "node": ">=20"
+  },
+  "packageManager": "pnpm@9.0.0",
+  "workspaces": [
+    "web"
+  ],
+  "scripts": {
+    "_comment": "Workspace-level scripts are added in Phase 0.2 (commitlint) and Phase 4 (web wiring)."
+  }
+}
