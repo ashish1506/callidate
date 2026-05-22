@@ -1,0 +1,274 @@
+# =============================================================================
+# Callidate — Compose BASE file (Stage 1.1)
+#
+# Source of truth for the topology described in BIBLE §B.1.
+# Overlays add per-profile knobs:
+#   - docker-compose.dev.yml  — port mappings, bind mounts, CALLIDATE_ENV=dev.
+#   - docker-compose.prod.yml — SHA-pinned images, CALLIDATE_ENV=prod, no ports.
+#
+# Conventions:
+#   - No host port mappings declared here. Profiles decide host-side exposure
+#     (BIBLE §C.4: "production exposes nothing except via Caddy").
+#   - Healthchecks on every long-lived service (BIBLE §C.5). The real /healthz
+#     endpoints land in Stages 2.7 (agent) and 5.x (web); until then the agent
+#     and web placeholders report ok-by-definition (`exit 0`) so `--wait`
+#     completes.
+#   - env_file uses compose's `required: false` for the per-developer
+#     `.env.<profile>.local` so the stack still boots without local secrets
+#     configured (the upstream Sarvam call just won't authenticate).
+#   - Relative paths are resolved against this file's directory; ../../ points
+#     at the repository root.
+#
+# Verified versions (2026-05-21):
+#   - postgres:16.4-alpine                          (Alembic baseline lands in Stage 1.2)
+#   - minio/minio:RELEASE.2025-09-07T16-13-09Z      (latest GA; bucket policy in Stage 1.3)
+#   - minio/mc:RELEASE.2025-08-13T08-35-41Z         (latest GA; init script in Stage 1.3)
+#   - livekit/livekit-server:v1.8.0                 (dev-mode keys in Stage 1.4)
+#   - python:3.13-slim, node:22-alpine              (placeholder until 2.1 / 5.1)
+# =============================================================================
+
+name: callidate
+
+services:
+  # ---------------------------------------------------------------------------
+  # Postgres 16 — relational store for conversations / turns / feedback / …
+  # `db/init.sql` runs once on first volume init and only creates extensions.
+  # All schema lives in Alembic (Stage 1.2+); the seed mount is added in 1.2.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-callidate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-callidate_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-callidate}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Read-only mount; extensions are created on first volume init only.
+      - ../../db/init.sql:/docker-entrypoint-initdb.d/00-init.sql:ro
+      # `make seed` invokes `psql -f` against this path AFTER Alembic creates
+      # the scenarios table. The DO block in seed.sql no-ops gracefully if
+      # Postgres' first-init pass reaches the file before Alembic has run
+      # (Stage 1.2 — BIBLE §D scenario seed).
+      - ../../db/seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-callidate} -d ${POSTGRES_DB:-callidate}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # MinIO — S3-compatible object storage for audio recordings.
+  # The bucket is PRIVATE from day one (BIBLE §C.4) — `minio-init` creates it
+  # with anon-deny in Stage 1.3.
+  # ---------------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_dev_password}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 2 http://localhost:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # MinIO bootstrap — one-shot job, runs once per `up` and exits 0.
+  # Stage 1.3 (BIBLE §C.4) creates the private audio bucket and applies a
+  # lifecycle rule. Every command below is idempotent so repeated `up` runs
+  # converge on the same state without churn.
+  #
+  # What we DO:
+  #   - Register `local` as an mc alias purely from env (`MC_HOST_<alias>`),
+  #     avoiding any write to ~/.mc/config.json inside the ephemeral container.
+  #   - Create the audio bucket if absent (`mc mb --ignore-existing`).
+  #   - Enable bucket versioning — a precondition for the noncurrent-version
+  #     lifecycle rule applied next.
+  #   - Import an ILM rule: noncurrent versions are expired after 30 days.
+  #
+  # What we deliberately DO NOT do:
+  #   - We never invoke `mc anonymous set` — MinIO's default deny-all policy
+  #     stays in force (BIBLE §C.4). The Stage 1.3 DoD verifies this by
+  #     asserting `curl http://localhost:9000/<bucket>/<key>` returns 403.
+  # ---------------------------------------------------------------------------
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      # `MC_HOST_<alias>=scheme://accessKey:secretKey@host:port` is the
+      # supported way to pre-register an alias purely from env. The compose
+      # interpolation here mirrors the credentials passed to the `minio`
+      # service above so they stay in lock-step under any profile.
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minioadmin}:${MINIO_ROOT_PASSWORD:-minioadmin_dev_password}@minio:9000
+      MINIO_BUCKET: ${MINIO_BUCKET:-hr-voice-recordings}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+
+        mc mb --ignore-existing "local/$$MINIO_BUCKET"
+        mc version enable "local/$$MINIO_BUCKET"
+
+        # Lifecycle rule (JSON wire format = AWS PutBucketLifecycleConfiguration).
+        # An empty Filter matches every object in the bucket.
+        mc ilm import "local/$$MINIO_BUCKET" <<'JSON'
+        {
+          "Rules": [
+            {
+              "ID": "expire-noncurrent-30d",
+              "Status": "Enabled",
+              "Filter": {},
+              "NoncurrentVersionExpiration": { "NoncurrentDays": 30 }
+            }
+          ]
+        }
+        JSON
+
+        echo "minio-init: bucket=$$MINIO_BUCKET ready (private, versioned, ILM noncurrent=30d)"
+
+  # ---------------------------------------------------------------------------
+  # LiveKit Server — WebRTC SFU + signaling.
+  #
+  # `--dev` enables debug logging + /debug/pprof and is INSECURE in prod
+  # (BIBLE §B.1 dev profile only — the prod overlay drops it). `--bind
+  # 0.0.0.0` is required so the signalling port is reachable from the agent
+  # container; without it LiveKit listens on the loopback of its network
+  # namespace and `make up --wait` times out.
+  #
+  # LIVEKIT_KEYS pins the API key pair LiveKit accepts. Without this env,
+  # `--dev` would auto-generate a fresh key on every boot, breaking token
+  # verification on the agent + web side (they sign with the
+  # LIVEKIT_API_KEY/SECRET pair from .env.<profile>.local). The values are
+  # interpolated by compose at parse time from the --env-file chain wired
+  # in the workspace Makefile; `:-` fallbacks make a developer without a
+  # `.env.<profile>.local` still boot a coherent stack (any non-empty
+  # string is valid in `--dev` mode — these are NOT real secrets).
+  # ---------------------------------------------------------------------------
+  livekit:
+    image: livekit/livekit-server:v1.8.0
+    restart: unless-stopped
+    command: --dev --bind 0.0.0.0
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-devsecret-local-only-min-32-characters}"
+    healthcheck:
+      # TCP connect to the signalling port. Chosen over `livekit-cli verify`
+      # because livekit-cli is shipped as a SEPARATE binary — bundling it
+      # would mean a sidecar or a custom image, both heavier than a TCP
+      # probe for the same liveness signal. `nc -z` is in busybox so it's
+      # available in the Alpine-based livekit-server image without extra
+      # packages. Returns 0 on connect, 1 on refused.
+      test: ["CMD-SHELL", "nc -z localhost 7880 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # Agent — Python (LiveKit Agents 1.5.x). Stage 2.1 lands the real multi-
+  # stage Dockerfile (BIBLE §C.8: build → runtime, non-root 1001:1001) and
+  # this service now builds from `agent/`. The runtime entry-point
+  # (`app.main:start`) is still a Stage 2.5 deliverable, so we override the
+  # Dockerfile CMD with `sleep infinity` here to keep the slot warm without
+  # crash-looping — the image itself is exercised by `docker build` in the
+  # Stage 2.1 DoD.
+  # ---------------------------------------------------------------------------
+  agent:
+    build:
+      # Compose resolves the context relative to THIS file (infra/compose/),
+      # so `../../agent` lands at the repo's agent/ directory. The Dockerfile
+      # path is implicit (`agent/Dockerfile`).
+      context: ../../agent
+    image: callidate-agent:dev
+    restart: unless-stopped
+    # TODO Stage 2.5: drop this override so the Dockerfile CMD
+    # (`uv run python -m app.main start`) runs the LiveKit worker.
+    command: ["sleep", "infinity"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      livekit:
+        condition: service_healthy
+    extra_hosts:
+      # Linux compat — on macOS/OrbStack this resolves natively; on Linux it
+      # routes container → host so the agent reaches host-native Ollama
+      # (BIBLE §B.1; Ollama runs on the Mac's Metal GPU, not inside compose).
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      # Placeholder — Stage 2.7 swaps to `curl -f http://localhost:8080/healthz`
+      # against the FastAPI admin port (BIBLE §C.5). The Dockerfile already
+      # declares the real HEALTHCHECK; compose overrides it here so the
+      # service flips to `healthy` before /healthz lands.
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 1s
+    env_file:
+      - path: ../../.env
+        required: true
+    volumes:
+      # Stage 4.6 — dead-letter JSONL fallback (BIBLE §C.2, §H.3). When the
+      # agent can't reach Postgres, ``failed_turns`` rows append to
+      # ``/var/log/callidate/failed_turns.jsonl`` instead; the periodic
+      # ``DeadLetterReconciler`` drains the queue back into the table once
+      # the DB recovers. The named volume survives container restarts so a
+      # crash mid-outage doesn't drop the queue.
+      - callidate_logs:/var/log/callidate
+
+  # ---------------------------------------------------------------------------
+  # Web — Next.js 16 (App Router). Stage 5.1 introduces the real Dockerfile
+  # and swaps `image:` for `build: ./web`; until then we keep the slot warm
+  # with a slim Node image running `sleep infinity`.
+  # ---------------------------------------------------------------------------
+  web:
+    image: node:22-alpine
+    restart: unless-stopped
+    command: ["sleep", "infinity"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    healthcheck:
+      # Placeholder — Stage 5.x swaps to `wget --spider http://localhost:3000/api/v1/healthz`.
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 1s
+    env_file:
+      - path: ../../.env
+        required: true
+
+volumes:
+  postgres_data:
+    name: callidate_postgres_data
+  minio_data:
+    name: callidate_minio_data
+  callidate_logs:
+    # Stage 4.6 — backs the §C.2 dead-letter JSONL queue. A named volume
+    # (not a bind mount) keeps the queue survival agnostic of host paths;
+    # the agent's runtime user (1001:1001) writes the first file on first
+    # dead-letter, and Docker initialises ownership on volume creation.
+    name: callidate_logs
+
+networks:
+  default:
+    name: callidate
