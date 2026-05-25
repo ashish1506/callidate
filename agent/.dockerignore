@@ -1,0 +1,52 @@
+# =============================================================================
+# Callidate — agent build-context filter.
+#
+# The Dockerfile's `COPY . .` would otherwise pull in the host venv (~250 MB
+# of mac-arch wheels useless inside a linux container), local caches, and
+# transient artefacts — bloating the image AND defeating the layer cache
+# every time pytest writes to .pytest_cache.
+#
+# Keep this list aligned with `.gitignore`: nothing checked into git that is
+# needed for the build should be excluded here.
+# =============================================================================
+
+# Python venvs / caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Build/dist artefacts
+build/
+dist/
+*.egg-info/
+
+# Editor / OS metadata
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Source control + CI artefacts
+.git/
+.gitignore
+*.log
+
+# Local env overrides (never bake into the image — secrets injected at run)
+.env
+.env.*
+!.env.example
+
+# Test recordings that bloat the build context but aren't needed at runtime
+# (the runtime container never replays cassettes — those are dev-only per
+# BIBLE §C.7).
+tests/

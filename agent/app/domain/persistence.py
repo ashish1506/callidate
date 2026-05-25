@@ -59,9 +59,18 @@ from app.domain.models import (
     ModelRun,
     Turn,
 )
-from app.observability import FAILED_TURNS, observe_turn_latency
+from app.observability import (
+    FAILED_TURNS,
+    end_turn_span,
+    observe_turn_latency,
+    record_child_span,
+    start_turn_span,
+)
+from app.services.sarvam_cost import estimate_costs
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from app.repositories.base import (
         EventsRepo,
         FailedTurnsRepo,
@@ -70,6 +79,10 @@ if TYPE_CHECKING:
     )
     from app.repositories.pg import PgPool
     from app.services.storage import StorageService
+    from app.services.transcript_publisher import (
+        TranscriptPublisher,
+        TranscriptRole,
+    )
 
 __all__ = [
     "AudioBuffer",
@@ -78,11 +91,33 @@ __all__ = [
     "SessionBinding",
     "TurnPersister",
     "bind_session",
+    "frames_duration_sec",
     "frames_to_wav",
 ]
 
 
 _log = structlog.get_logger("app.domain.persistence")
+
+
+# BIBLE §C.1 caps log-line field bodies at 512 chars; we cap at 500 and
+# tack on a ``<truncated:len=N>`` marker so the original length stays
+# observable when a single utterance overflows.
+_LOG_PREVIEW_LIMIT = 500
+
+
+def _preview(text: str | None, limit: int = _LOG_PREVIEW_LIMIT) -> str | None:
+    """Truncate ``text`` for log emission while staying under §C.1's 512 cap.
+
+    ``None`` round-trips as ``None`` so log lines reading "no value" are
+    distinguishable from "empty string". Longer-than-limit text is
+    suffixed with ``<truncated:len=N>`` so the dashboard / grep flow
+    can see the original size without paging the full body.
+    """
+    if text is None:
+        return None
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}…<truncated:len={len(text)}>"
 
 
 # BIBLE §D.6 — canonical event types this persister emits. Holding them
@@ -131,10 +166,17 @@ class AudioBuffer:
     Kept as a value class (not a tuple) so the call sites are
     self-documenting and a future evolution (e.g. tagging the buffer with
     a duration so dashboards can plot per-turn audio length) is additive.
+
+    ``duration_sec`` is set by :class:`PerTurnAudioCapture` (which knows
+    the per-frame sample rate × frame count) and consumed by the cost
+    estimator in :func:`TurnPersister._flush`. Callers that construct
+    an ``AudioBuffer`` directly from raw bytes (e.g. unit tests) may
+    leave it ``None`` — the §D.4 cost column then stays NULL.
     """
 
     data: bytes
     content_type: str = _DEFAULT_AUDIO_CONTENT_TYPE
+    duration_sec: float | None = None
 
 
 # =============================================================================
@@ -230,6 +272,8 @@ class TurnPersister:
         temperature: float | None = None,
         top_p: float | None = None,
         total_turn_budget_ms: int | None = None,
+        stt_rate_inr_per_min: float = 0.0,
+        tts_rate_inr_per_1k_chars: float = 0.0,
     ) -> None:
         # Repository handles — all asyncpg-backed, see app.repositories.*.
         # The pool is held separately so the §C.6 transactional INSERT
@@ -265,6 +309,12 @@ class TurnPersister:
         # in-memory unit suite) get the same row-count behaviour as
         # before this stage landed.
         self._total_turn_budget_ms = total_turn_budget_ms
+        # Sarvam cost-estimate rates (BIBLE §D.4 — turns.sarvam_*_cost_inr).
+        # Defaults are 0.0 so a test or unwired call site gets ``₹0`` (not
+        # ``None``) when audio / chars were measured — the §D.4 NULL/0
+        # distinction is preserved at the column level by the flush logic.
+        self._stt_rate_inr_per_min = stt_rate_inr_per_min
+        self._tts_rate_inr_per_1k_chars = tts_rate_inr_per_1k_chars
 
         # In-flight turn — populated by ``on_turn_started`` and consumed
         # by ``on_turn_completed``. ``None`` between turns; a defensive
@@ -295,9 +345,48 @@ class TurnPersister:
         return self._conversation_id
 
     @property
+    def scenario_id(self) -> str:
+        """The scenario id pinned at persister construction.
+
+        Exposed read-only so :class:`SessionBinding` can stamp the value
+        onto its per-turn OTel root span without reaching into the private
+        ``_scenario_id`` slot. The persister owns the canonical value
+        because it also threads it into the Prometheus latency labels
+        (``observe_turn_latency``) and the dead-letter payload — keeping
+        one source of truth means a future tenancy change ripples through
+        one property, not a dozen call sites.
+        """
+        return self._scenario_id
+
+    @property
     def current_turn_index(self) -> int | None:
         """The in-flight turn's index, or ``None`` between turns."""
         return self._current.turn_index if self._current is not None else None
+
+    @property
+    def current_turn_id(self) -> UUID | None:
+        """The in-flight turn's UUID, or ``None`` between turns.
+
+        Used by :class:`SessionBinding` to stamp ``turn_id`` onto the
+        live-transcript data-channel payloads (Phase 5.6.a). The id is
+        the same UUID the §D ``turns`` row will eventually carry, so the
+        web client's rolling-window dedupe key matches what the admin
+        UI (Phase 6) will show on the persisted detail view.
+        """
+        return self._current.turn_id if self._current is not None else None
+
+    @property
+    def current_turn_elapsed_ms(self) -> int | None:
+        """Milliseconds since ``on_turn_started`` for the in-flight turn.
+
+        ``None`` between turns. Used by :class:`SessionBinding` so every
+        event-hop log carries a relative timestamp — letting a single
+        grep across one turn show the wall-clock waterfall (STT done at
+        +1.2s, LLM first token at +2.1s, …) without joining log ts.
+        """
+        if self._current is None:
+            return None
+        return int((time.monotonic() - self._current.started_monotonic) * 1000)
 
     @property
     def pending_tasks(self) -> int:
@@ -337,6 +426,11 @@ class TurnPersister:
             temperature=float(self._temperature) if self._temperature is not None else None,
             top_p=float(self._top_p) if self._top_p is not None else None,
         )
+        self._log.info(
+            "persister.turn.started",
+            turn_index=idx,
+            turn_id=str(self._current.turn_id),
+        )
         self._current.events.append(
             (
                 _EVENT_STT_STARTED,
@@ -366,6 +460,17 @@ class TurnPersister:
         self._current.stt_latency_ms = latency_ms
         self._current.sarvam_stt_request_id = request_id
         observe_turn_latency("stt", self._scenario_id, latency_ms)
+        self._log.info(
+            "persister.stt.completed",
+            turn_index=self._current.turn_index,
+            transcript_chars=len(transcript),
+            transcript=_preview(transcript),
+            stt_latency_ms=latency_ms,
+            sarvam_stt_request_id=request_id,
+            elapsed_ms_in_turn=int(
+                (time.monotonic() - self._current.started_monotonic) * 1000,
+            ),
+        )
         self._current.events.append(
             (
                 _EVENT_STT_COMPLETED,
@@ -390,6 +495,15 @@ class TurnPersister:
         self._current.llm_first_token_ms = first_token_ms
         if request_id and not self._current.llm_request_id:
             self._current.llm_request_id = request_id
+        self._log.info(
+            "persister.llm.first_token",
+            turn_index=self._current.turn_index,
+            first_token_ms=first_token_ms,
+            request_id=request_id,
+            elapsed_ms_in_turn=int(
+                (time.monotonic() - self._current.started_monotonic) * 1000,
+            ),
+        )
         self._current.events.append(
             (
                 _EVENT_LLM_FIRST_TOKEN,
@@ -439,6 +553,19 @@ class TurnPersister:
         if request_id and not self._current.llm_request_id:
             self._current.llm_request_id = request_id
         observe_turn_latency("llm", self._scenario_id, latency_ms)
+        self._log.info(
+            "persister.llm.completed",
+            turn_index=self._current.turn_index,
+            llm_latency_ms=latency_ms,
+            output_chars=len(response),
+            response=_preview(response),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            request_id=request_id,
+            elapsed_ms_in_turn=int(
+                (time.monotonic() - self._current.started_monotonic) * 1000,
+            ),
+        )
         self._current.events.append(
             (
                 _EVENT_LLM_COMPLETED,
@@ -466,6 +593,15 @@ class TurnPersister:
         self._current.tts_first_byte_ms = first_byte_ms
         if request_id and not self._current.sarvam_tts_request_id:
             self._current.sarvam_tts_request_id = request_id
+        self._log.info(
+            "persister.tts.first_byte",
+            turn_index=self._current.turn_index,
+            first_byte_ms=first_byte_ms,
+            request_id=request_id,
+            elapsed_ms_in_turn=int(
+                (time.monotonic() - self._current.started_monotonic) * 1000,
+            ),
+        )
         self._current.events.append(
             (
                 _EVENT_TTS_FIRST_BYTE,
@@ -490,6 +626,15 @@ class TurnPersister:
         if request_id and not self._current.sarvam_tts_request_id:
             self._current.sarvam_tts_request_id = request_id
         observe_turn_latency("tts", self._scenario_id, latency_ms)
+        self._log.info(
+            "persister.tts.completed",
+            turn_index=self._current.turn_index,
+            tts_latency_ms=latency_ms,
+            request_id=request_id,
+            elapsed_ms_in_turn=int(
+                (time.monotonic() - self._current.started_monotonic) * 1000,
+            ),
+        )
         self._current.events.append(
             (
                 _EVENT_TTS_COMPLETED,
@@ -540,6 +685,35 @@ class TurnPersister:
             self._log.warning("persistence.turn.completed_without_start")
             return
         finished = self._current
+        total_ms = int((time.monotonic() - finished.started_monotonic) * 1000)
+        # One-line per-turn waterfall summary — every component latency and
+        # both texts side by side, so grepping ``event=persister.turn.summary``
+        # gives a complete view of what happened in the turn without joining
+        # individual hop events. Texts are §C.1-truncated; bodies always
+        # under 512 chars on the wire.
+        self._log.info(
+            "persister.turn.summary",
+            turn_index=finished.turn_index,
+            turn_id=str(finished.turn_id),
+            total_ms=total_ms,
+            stt_latency_ms=finished.stt_latency_ms,
+            llm_first_token_ms=finished.llm_first_token_ms,
+            llm_total_ms=finished.llm_latency_ms,
+            tts_first_byte_ms=finished.tts_first_byte_ms,
+            tts_total_ms=finished.tts_latency_ms,
+            user_transcript_chars=(
+                len(finished.user_transcript) if finished.user_transcript else 0
+            ),
+            user_transcript=_preview(finished.user_transcript),
+            llm_response_chars=(len(finished.llm_response) if finished.llm_response else 0),
+            llm_response=_preview(finished.llm_response),
+            sarvam_stt_request_id=finished.sarvam_stt_request_id,
+            sarvam_tts_request_id=finished.sarvam_tts_request_id,
+            input_tokens=finished.input_tokens,
+            output_tokens=finished.output_tokens,
+            has_user_audio=finished.user_audio is not None,
+            has_assistant_audio=finished.assistant_audio is not None,
+        )
         self._current = None
         self._spawn(self._flush(finished))
 
@@ -758,6 +932,35 @@ class TurnPersister:
         grep gate honest — all §D writes still go through the
         repository layer.
         """
+        # Sarvam cost-estimate (BIBLE §D.4 — turns.sarvam_*_cost_inr).
+        # Inputs are NULL when the corresponding leg never produced a
+        # measurable quantity: ``stt_audio_sec`` is NULL when no audio
+        # was captured (or the buffer carried no duration metadata —
+        # e.g. unit-test raw bytes); ``tts_char_count`` is NULL when
+        # the LLM produced no text (e.g. STT failed upstream and the
+        # turn dead-letters before the LLM ran). The cost column then
+        # also stays NULL — preserving the §D.7 "0 vs NULL" distinction
+        # the model_runs column already encodes.
+        stt_audio_sec_value: float | None = (
+            t.user_audio.duration_sec if t.user_audio is not None else None
+        )
+        tts_char_count: int | None = len(t.llm_response) if t.llm_response is not None else None
+        costs = estimate_costs(
+            stt_audio_sec_value,
+            tts_char_count,
+            stt_rate_inr_per_min=self._stt_rate_inr_per_min,
+            tts_rate_inr_per_1k_chars=self._tts_rate_inr_per_1k_chars,
+        )
+        stt_audio_sec_decimal: Decimal | None = (
+            Decimal(str(stt_audio_sec_value)).quantize(Decimal("0.001"))
+            if stt_audio_sec_value is not None
+            else None
+        )
+        sarvam_stt_cost_inr: Decimal | None = (
+            costs.stt_inr if stt_audio_sec_value is not None else None
+        )
+        sarvam_tts_cost_inr: Decimal | None = costs.tts_inr if tts_char_count is not None else None
+
         turn = Turn(
             id=t.turn_id,
             conversation_id=self._conversation_id,
@@ -773,6 +976,10 @@ class TurnPersister:
             total_latency_ms=total_latency_ms,
             sarvam_stt_request_id=t.sarvam_stt_request_id,
             sarvam_tts_request_id=t.sarvam_tts_request_id,
+            stt_audio_sec=stt_audio_sec_decimal,
+            tts_char_count=tts_char_count,
+            sarvam_stt_cost_inr=sarvam_stt_cost_inr,
+            sarvam_tts_cost_inr=sarvam_tts_cost_inr,
         )
         async with self._pool.transaction() as conn:
             turn_row = await self._turns.create(turn, conn=conn)
@@ -908,6 +1115,29 @@ class TurnPersister:
 # =============================================================================
 
 
+def frames_duration_sec(frames: list[Any]) -> float | None:
+    """Return total audio duration in seconds, or ``None`` for an empty list.
+
+    Used by :class:`PerTurnAudioCapture` to stamp ``AudioBuffer.duration_sec``
+    so the cost estimator in :func:`TurnPersister._flush` can bill STT
+    against actual audio length rather than processing latency. Each
+    frame contributes ``samples_per_channel / sample_rate`` seconds; the
+    function assumes a uniform sample rate (matches the v1-local
+    pipeline, which only carries 16 kHz mono). A frame whose
+    ``sample_rate`` is missing or zero is skipped — defensive against a
+    future codec swap that produces partial metadata.
+    """
+    if not frames:
+        return None
+    total = 0.0
+    for f in frames:
+        rate = int(getattr(f, "sample_rate", 0) or 0)
+        samples = int(getattr(f, "samples_per_channel", 0) or 0)
+        if rate > 0 and samples > 0:
+            total += samples / rate
+    return total if total > 0 else None
+
+
 def frames_to_wav(frames: list[Any]) -> bytes:
     """Concatenate ``rtc.AudioFrame``-shaped objects into a single WAV blob.
 
@@ -1010,21 +1240,42 @@ class PerTurnAudioCapture:
 
         Returns ``None`` when no frames have been buffered (e.g. mic was
         muted, or the input tap was not wired). Callers pass the result
-        to :meth:`TurnPersister.attach_user_audio`.
+        to :meth:`TurnPersister.attach_user_audio`. ``duration_sec`` is
+        derived from per-frame ``samples_per_channel`` × ``sample_rate``
+        so the §D.4 cost column can bill against actual audio length.
         """
         with self._lock:
             frames = self._user_frames
             self._user_frames = []
         wav = frames_to_wav(frames)
-        return AudioBuffer(data=wav, content_type=_DEFAULT_AUDIO_CONTENT_TYPE) if wav else None
+        if not wav:
+            return None
+        return AudioBuffer(
+            data=wav,
+            content_type=_DEFAULT_AUDIO_CONTENT_TYPE,
+            duration_sec=frames_duration_sec(frames),
+        )
 
     def take_assistant_buffer(self) -> AudioBuffer | None:
-        """Return a ``WAV`` buffer of TTS frames captured since the last call."""
+        """Return a ``WAV`` buffer of TTS frames captured since the last call.
+
+        ``duration_sec`` is set symmetrically with the user side so a
+        future "TTS billed seconds vs delivered seconds" dashboard can
+        join on the same column. TTS is billed by character (§D.4
+        ``tts_char_count``), not by seconds — duration here is for
+        observability, not cost.
+        """
         with self._lock:
             frames = self._assistant_frames
             self._assistant_frames = []
         wav = frames_to_wav(frames)
-        return AudioBuffer(data=wav, content_type=_DEFAULT_AUDIO_CONTENT_TYPE) if wav else None
+        if not wav:
+            return None
+        return AudioBuffer(
+            data=wav,
+            content_type=_DEFAULT_AUDIO_CONTENT_TYPE,
+            duration_sec=frames_duration_sec(frames),
+        )
 
     # -------------------------------------------------------------------------
     # Wiring — wraps the AgentSession's audio chains. The wrapped objects
@@ -1090,16 +1341,48 @@ class SessionBinding:
     methods directly via the public surface below.
     """
 
-    __slots__ = ("_audio_capture", "_persister", "_stt")
+    __slots__ = (
+        "_audio_capture",
+        "_log",
+        "_persister",
+        "_scenario_id",
+        "_stt",
+        "_transcript_publisher",
+        "_turn_span",
+    )
 
     def __init__(
         self,
         persister: TurnPersister,
         audio_capture: PerTurnAudioCapture | None,
+        *,
+        transcript_publisher: TranscriptPublisher | None = None,
     ) -> None:
         self._persister = persister
         self._audio_capture = audio_capture
+        # Optional — Phase 5.6.a injects a publisher so user / assistant
+        # text can be broadcast on the LiveKit data channel as soon as
+        # each side completes. Tests that exercise the persistence path
+        # directly omit it (publishing is a side-channel concern).
+        self._transcript_publisher = transcript_publisher
         self._stt = _PendingSTT()
+        # Scenario id pulled off the persister so the OTel turn span can
+        # tag without re-resolving from the room metadata.
+        self._scenario_id = persister.scenario_id
+        # Per-turn OTel root span. ``None`` between turns, and ``None``
+        # always when tracing is disabled (``start_turn_span`` is a thin
+        # passthrough that allocates spans on the no-op tracer in that
+        # case — keeping the slot lets us re-end the same instance on
+        # close without an ``is_recording`` probe at every call site).
+        self._turn_span: Span | None = None
+        # Pre-bound logger so every event-hop line carries the
+        # conversation_id and the publisher-attached flag without each
+        # log call repeating them. Greppable end-to-end:
+        # ``logger=app.domain.persistence event=binding.*``.
+        self._log = _log.bind(
+            conversation_id=str(persister.conversation_id),
+            transcript_publisher=transcript_publisher is not None,
+        )
 
     # -------------------------------------------------------------------------
     # AgentSession event handlers — each is invoked by an ``on(...)`` callback
@@ -1108,19 +1391,47 @@ class SessionBinding:
 
     def handle_user_input_transcribed(self, event: Any) -> None:
         """Capture the final transcript; allocate a turn on first arrival."""
-        if not getattr(event, "is_final", False):
+        is_final = bool(getattr(event, "is_final", False))
+        transcript = str(getattr(event, "transcript", "") or "")
+        self._log.info(
+            "binding.user_input_transcribed",
+            is_final=is_final,
+            chars=len(transcript),
+            text=_preview(transcript),
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
+        if not is_final:
             return  # interim hypothesis — not a turn boundary.
         if self._persister.current_turn_index is None:
             self._persister.on_turn_started()
-        self._stt.transcript = str(getattr(event, "transcript", ""))
+            # Allocate the OTel root span for this turn. The span starts
+            # at "now" — close enough to user END_SPEECH for the Tempo
+            # waterfall, since LiveKit hands ``user_input_transcribed``
+            # to us within tens of ms of the VAD endpoint. ``turn_id``
+            # is the persister's UUID so the span correlates with the
+            # §D ``turns`` row when an admin clicks through.
+            self._open_turn_span()
+        self._stt.transcript = transcript
         self._flush_stt_if_ready()
 
     def handle_conversation_item_added(self, event: Any) -> None:
-        """Record the assistant text the moment LiveKit logs it to chat ctx."""
+        """Record the assistant text the moment LiveKit logs it to chat ctx.
+
+        Also fires the Phase 5.6.a transcript publisher so the web client
+        sees the assistant reply within ~100 ms of it being finalised —
+        the chat-context event fires before the LLMMetrics ``llm.completed``
+        and is the lowest-latency observation point for the completed
+        assistant text on the LiveKit 1.5 event stream.
+        """
         item = getattr(event, "item", None)
-        if item is None:
-            return
-        if getattr(item, "role", None) != "assistant":
+        role = getattr(item, "role", None) if item is not None else None
+        if item is None or role != "assistant":
+            self._log.info(
+                "binding.conversation_item_added.skipped",
+                role=role,
+                has_item=item is not None,
+            )
             return
         text = getattr(item, "text_content", None)
         if not isinstance(text, str):
@@ -1129,12 +1440,25 @@ class SessionBinding:
             # does not silently drop the text.
             content = getattr(item, "content", None)
             text = "".join(str(p) for p in content) if isinstance(content, list) else ""
+        # This is the *final assistant text the TTS will synthesize* — log
+        # it in full (truncated only at §C.1's 512-char cap) so a dev who
+        # asks "what did the agent actually say?" has a single grep target.
+        self._log.info(
+            "binding.conversation_item_added",
+            role=role,
+            chars=len(text),
+            text_to_tts=_preview(text),
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
         self._persister.set_llm_response(text)
+        self._publish_transcript(role="assistant", text=text)
 
     def handle_metrics_collected(self, event: Any) -> None:
         """Dispatch on the metrics ``type`` discriminator (STT / LLM / TTS)."""
         m = getattr(event, "metrics", None)
         if m is None:
+            self._log.info("binding.metrics_collected.empty")
             return
         m_type = getattr(m, "type", None)
         if m_type == "stt_metrics":
@@ -1143,18 +1467,28 @@ class SessionBinding:
             self._on_llm_metrics(m)
         elif m_type == "tts_metrics":
             self._on_tts_metrics(m)
-        # ``eou_metrics`` / ``vad_metrics`` are §C.5 useful but not on
-        # the §D turn-row hot path; Phase 4.5 (latency instrumentation)
-        # will route them to the Prometheus histogram.
+        else:
+            # ``eou_metrics`` / ``vad_metrics`` are §C.5 useful but not on
+            # the §D turn-row hot path; Phase 4.5 (latency instrumentation)
+            # will route them to the Prometheus histogram. We still log the
+            # type so a missed signal is visible end-to-end.
+            self._log.info("binding.metrics_collected.other", metrics_type=m_type)
 
     def handle_agent_state_changed(self, event: Any) -> None:
         """Flush the turn when the assistant stops speaking."""
-        if (
-            getattr(event, "old_state", None) == "speaking"
-            and getattr(event, "new_state", None) == "listening"
-        ):
+        old_state = getattr(event, "old_state", None)
+        new_state = getattr(event, "new_state", None)
+        self._log.info(
+            "binding.agent_state_changed",
+            old_state=old_state,
+            new_state=new_state,
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
+        if old_state == "speaking" and new_state == "listening":
             self._attach_audio_if_present()
             self._persister.on_turn_completed()
+            self._close_turn_span()
             self._stt.reset()
 
     def handle_close(self, _event: Any) -> None:
@@ -1162,6 +1496,7 @@ class SessionBinding:
         self._attach_audio_if_present()
         if self._persister.current_turn_index is not None:
             self._persister.on_turn_completed()
+            self._close_turn_span()
             self._stt.reset()
 
     # -------------------------------------------------------------------------
@@ -1170,11 +1505,39 @@ class SessionBinding:
 
     def _on_stt_metrics(self, m: Any) -> None:
         """Stash STT latency + request id; flush ``stt.completed`` if ready."""
+        latency_ms = int(float(getattr(m, "duration", 0.0)) * 1000)
+        request_id_raw = str(getattr(m, "request_id", "") or "")
+        audio_sec = float(getattr(m, "audio_duration", 0.0) or 0.0) or None
+        self._log.info(
+            "binding.stt_metrics",
+            stt_latency_ms=latency_ms,
+            sarvam_stt_request_id=request_id_raw or None,
+            audio_duration_sec=audio_sec,
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+            stt_pending_transcript_chars=(
+                len(self._stt.transcript) if self._stt.transcript is not None else None
+            ),
+        )
         if self._persister.current_turn_index is None:
             self._persister.on_turn_started()
-        self._stt.latency_ms = int(float(getattr(m, "duration", 0.0)) * 1000)
-        request_id_raw = str(getattr(m, "request_id", "") or "")
+            self._open_turn_span()
+        self._stt.latency_ms = latency_ms
         self._stt.request_id = request_id_raw or None
+        # Reconstruct a child span for STT with the right bar width in
+        # the Tempo flamegraph. No-op when tracing is off or the parent
+        # span never opened (see :func:`record_child_span`).
+        record_child_span(
+            parent=self._turn_span,
+            name="stt",
+            latency_ms=latency_ms,
+            attributes={
+                "callidate.stt.request_id": request_id_raw or None,
+                "callidate.stt.audio_duration_sec": audio_sec,
+            },
+        )
+        if self._turn_span is not None:
+            self._turn_span.set_attribute("callidate.stt.latency_ms", latency_ms)
         self._flush_stt_if_ready()
 
     def _on_llm_metrics(self, m: Any) -> None:
@@ -1184,6 +1547,37 @@ class SessionBinding:
         request_id = str(getattr(m, "request_id", "") or "") or None
         prompt_tokens = int(getattr(m, "prompt_tokens", 0) or 0)
         completion_tokens = int(getattr(m, "completion_tokens", 0) or 0)
+        self._log.info(
+            "binding.llm_metrics",
+            llm_first_token_ms=ttft_ms,
+            llm_total_ms=total_ms,
+            request_id=request_id,
+            prompt_tokens=prompt_tokens or None,
+            completion_tokens=completion_tokens or None,
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
+        # Reconstructed child span: width = total LLM latency. The TTFT
+        # is stamped as an attribute on the same span (rather than a
+        # nested span) so the flamegraph stays readable for short turns.
+        record_child_span(
+            parent=self._turn_span,
+            name="llm",
+            latency_ms=total_ms,
+            attributes={
+                "callidate.llm.ttft_ms": ttft_ms,
+                "callidate.llm.request_id": request_id,
+                "callidate.llm.prompt_tokens": prompt_tokens or None,
+                "callidate.llm.completion_tokens": completion_tokens or None,
+            },
+        )
+        if self._turn_span is not None:
+            self._turn_span.set_attribute("callidate.llm.ttft_ms", ttft_ms)
+            self._turn_span.set_attribute("callidate.llm.latency_ms", total_ms)
+            if prompt_tokens:
+                self._turn_span.set_attribute("callidate.llm.prompt_tokens", prompt_tokens)
+            if completion_tokens:
+                self._turn_span.set_attribute("callidate.llm.completion_tokens", completion_tokens)
         self._persister.on_llm_first_token(
             first_token_ms=ttft_ms,
             request_id=request_id,
@@ -1207,6 +1601,29 @@ class SessionBinding:
         ttfb_ms = int(float(getattr(m, "ttfb", 0.0)) * 1000)
         total_ms = int(float(getattr(m, "duration", 0.0)) * 1000)
         request_id = str(getattr(m, "request_id", "") or "") or None
+        self._log.info(
+            "binding.tts_metrics",
+            tts_first_byte_ms=ttfb_ms,
+            tts_total_ms=total_ms,
+            request_id=request_id,
+            current_turn_index=self._persister.current_turn_index,
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
+        # TTS child span: bar width covers the full generation cost; the
+        # ``ttfb_ms`` attribute on the parent turn span carries the §C.5
+        # first-byte marker (the Tempo UI's table view filters on it).
+        record_child_span(
+            parent=self._turn_span,
+            name="tts",
+            latency_ms=total_ms,
+            attributes={
+                "callidate.tts.ttfb_ms": ttfb_ms,
+                "callidate.tts.request_id": request_id,
+            },
+        )
+        if self._turn_span is not None:
+            self._turn_span.set_attribute("callidate.tts.ttfb_ms", ttfb_ms)
+            self._turn_span.set_attribute("callidate.tts.latency_ms", total_ms)
         self._persister.on_tts_first_byte(
             first_byte_ms=ttfb_ms,
             request_id=request_id,
@@ -1228,9 +1645,53 @@ class SessionBinding:
             latency_ms=self._stt.latency_ms,
             request_id=self._stt.request_id,
         )
+        # Phase 5.6.a — broadcast the user transcript on the data channel
+        # so the web ``TranscriptLive`` pane updates as soon as STT
+        # finalises (the §5.6 DoD: ~100 ms after the agent emits).
+        self._publish_transcript(role="user", text=self._stt.transcript)
         # We do NOT reset here — the persister's ``stt.completed`` event
         # is idempotent on re-fire (the on_stt_completed body overwrites
         # the in-flight fields), and the reset happens on turn boundary.
+
+    def _publish_transcript(self, *, role: TranscriptRole, text: str) -> None:
+        """Push a transcript message onto the LiveKit data channel.
+
+        No-op when (a) no publisher is wired (the persistence-only test
+        path); (b) there is no in-flight turn (defensive — the binding
+        always allocates one before reaching the publish points); or
+        (c) the text is empty (publishing an empty bubble would only
+        confuse the rolling-window view).
+        """
+        if self._transcript_publisher is None or not text:
+            self._log.info(
+                "binding.publish_transcript.skipped",
+                role=role,
+                chars=len(text),
+                reason=("no_publisher" if self._transcript_publisher is None else "empty_text"),
+            )
+            return
+        turn_id = self._persister.current_turn_id
+        if turn_id is None:
+            self._log.info(
+                "binding.publish_transcript.skipped",
+                role=role,
+                chars=len(text),
+                reason="no_inflight_turn",
+            )
+            return
+        self._log.info(
+            "binding.publish_transcript",
+            role=role,
+            chars=len(text),
+            text=_preview(text),
+            turn_id=str(turn_id),
+            elapsed_ms_in_turn=self._persister.current_turn_elapsed_ms,
+        )
+        self._transcript_publisher.publish(
+            role=role,
+            text=text,
+            turn_id=str(turn_id),
+        )
 
     def _attach_audio_if_present(self) -> None:
         """Push captured audio buffers into the persister, if a capture is wired."""
@@ -1244,12 +1705,50 @@ class SessionBinding:
         if assistant is not None:
             self._persister.attach_assistant_audio(assistant)
 
+    # -------------------------------------------------------------------------
+    # OTel turn-span lifecycle (LATENCY_BUDGET.md §P0).
+    #
+    # ``_open_turn_span`` allocates the root span on either branch of the
+    # turn-start race (``user_input_transcribed`` final OR ``stt_metrics``,
+    # whichever arrives first — see :class:`_PendingSTT` for why both paths
+    # touch ``on_turn_started``). Idempotent so the second branch is a no-op.
+    #
+    # ``_close_turn_span`` ends the span on the assistant-finished-speaking
+    # state transition. The helper tolerates a missing span so the close
+    # path can be unconditional (tracing-disabled + tests-don't-allocate).
+    # -------------------------------------------------------------------------
+
+    def _open_turn_span(self) -> None:
+        """Allocate the OTel root span for the in-flight turn, if not already open.
+
+        Reads the freshly-allocated ``current_turn_id`` off the persister so
+        the span attribute matches the §D ``turns`` row's primary key. A
+        ``None`` ``turn_id`` (the persister already started a turn but the
+        UUID hasn't materialised — defensive) is passed through; the span
+        still anchors the conversation + scenario tags.
+        """
+        if self._turn_span is not None:
+            return
+        turn_id = self._persister.current_turn_id
+        self._turn_span = start_turn_span(
+            conversation_id=str(self._persister.conversation_id),
+            scenario_id=self._scenario_id,
+            turn_index=self._persister.current_turn_index,
+            turn_id=str(turn_id) if turn_id is not None else None,
+        )
+
+    def _close_turn_span(self) -> None:
+        """End the in-flight turn span and clear the slot."""
+        end_turn_span(self._turn_span)
+        self._turn_span = None
+
 
 def bind_session(
     session: Any,
     persister: TurnPersister,
     *,
     audio_capture: PerTurnAudioCapture | None = None,
+    transcript_publisher: TranscriptPublisher | None = None,
 ) -> SessionBinding:
     """Wire a LiveKit ``AgentSession`` to drive a :class:`TurnPersister`.
 
@@ -1275,13 +1774,24 @@ def bind_session(
     instance; when supplied, captured WAV buffers are attached just
     before flush. Tests driving the persister directly omit it.
 
+    ``transcript_publisher`` is the optional Phase 5.6.a broadcaster;
+    when supplied, the binding fires a data-channel ``transcript``
+    message on each ``stt.completed`` (user text) and on
+    ``conversation_item_added`` (assistant text, which arrives at or
+    before ``llm.completed`` on the LiveKit 1.5 event stream). Tests
+    that only care about persistence omit it.
+
     Returns the :class:`SessionBinding` so tests can fire handlers
     synthetically and the call site can stash a reference for the
     drain callback (it is not used elsewhere, but holding a strong
     reference keeps the registered closures alive past the binder
     function frame).
     """
-    binding = SessionBinding(persister, audio_capture)
+    binding = SessionBinding(
+        persister,
+        audio_capture,
+        transcript_publisher=transcript_publisher,
+    )
     session.on("user_input_transcribed", binding.handle_user_input_transcribed)
     session.on("conversation_item_added", binding.handle_conversation_item_added)
     session.on("metrics_collected", binding.handle_metrics_collected)

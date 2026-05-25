@@ -35,8 +35,9 @@ Per-job composition (4.3):
   4. Stamp the scenario's voice (speaker + pace) onto the SarvamTTS
      plugin via ``update_options(...)`` — the plugin's defaults would
      otherwise pick "shubh", which is not on §A's per-scenario map.
-  5. Load the system prompt from the stub :class:`PromptRegistry`
-     (Phase 7.1 replaces it with the disk-backed + hashed loader).
+  5. Load the system prompt via the disk-backed :class:`PromptRegistry`
+     — bootstrapped once per child process against ``agent/prompts/*.md``
+     and the §D.2 ``prompt_versions`` table.
   6. Compose ``AgentSession(vad, stt.plugin, llm.plugin, tts.plugin)``
      and ``await session.start(agent=Agent(instructions=...), room=...)``.
   7. Register a shutdown callback that closes the three wrappers — each
@@ -89,18 +90,21 @@ from app.domain.persistence import (
 )
 from app.http_app import create_app
 from app.logging_setup import configure_logging
+from app.observability import configure_tracing, shutdown_tracing
 from app.repositories.conversations import PgConversationsRepo
 from app.repositories.events import PgEventsRepo
 from app.repositories.failed_turns import PgFailedTurnsRepo
 from app.repositories.model_runs import PgModelRunsRepo
 from app.repositories.pg import PgPool, bootstrap_pool, shutdown_pool
+from app.repositories.prompts import PgPromptsRepo
 from app.repositories.turns import PgTurnsRepo
 from app.services.ollama_llm import OllamaLLM
-from app.services.prompt_registry import PromptRegistry
+from app.services.prompt_registry import DEFAULT_PROMPTS_DIR, PromptRegistry
 from app.services.sarvam_stt import SarvamSTT
 from app.services.sarvam_tts import SarvamTTS
 from app.services.scenarios_catalog import ScenariosCatalog, resolve_scenario_id
 from app.services.storage import bootstrap_storage, get_storage, shutdown_storage
+from app.services.transcript_publisher import TranscriptPublisher
 
 __all__ = ["entrypoint", "main", "prewarm"]
 
@@ -121,15 +125,16 @@ _VAD_SAMPLE_RATE: Literal[16000] = 16_000
 _VAD_USERDATA_KEY = "vad"
 
 
-# Module-level singletons for read-only resources whose state never
-# depends on the job. ``ScenariosCatalog`` is an immutable in-memory
-# mirror of ``db/seed.sql`` (Phase 4.4 will swap it for an asyncpg-backed
-# repo) and ``PromptRegistry`` is the 4.3 stub returning the placeholder
-# Hinglish system prompt (Phase 7.1 swaps it for the file-backed loader).
-# Both are cheap to construct; making them module-level avoids paying the
-# Decimal-conversion cost on every job.
+# Module-level singleton for the immutable in-memory mirror of
+# ``db/seed.sql`` — kept process-wide so the Decimal-conversion cost is
+# paid once per child process. The :class:`PromptRegistry` is *not*
+# module-level: it needs the asyncpg-backed ``PgPromptsRepo`` to upsert
+# rows during bootstrap, and the pool is only available inside
+# :func:`entrypoint` (the FastAPI parent's lifespan does not reach the
+# LiveKit child process). The registry is therefore constructed per-job
+# after :func:`bootstrap_pool` returns; bootstrap itself is idempotent
+# across reboots whose on-disk content is unchanged.
 _SCENARIOS = ScenariosCatalog()
-_PROMPTS = PromptRegistry()
 
 
 # -----------------------------------------------------------------------------
@@ -187,6 +192,16 @@ def prewarm(proc: JobProcess) -> None:
     shape as the rest of the §C.3 settings surface.
     """
     settings = get_settings()
+    # OTel TracerProvider is process-local, and LiveKit Agents spawns the
+    # worker as a *child* process via ``multiprocessing.spawn`` — the
+    # provider installed in ``main()`` (parent process) does not propagate.
+    # Without this call the binding's ``start_turn_span`` runs on the
+    # default no-op tracer, producing ``NonRecordingSpan`` instances that
+    # silently drop on close, so Tempo never sees ``turn``/``stt``/``llm``
+    # /``tts`` spans even though the rest of the pipeline works.
+    # ``configure_tracing`` is idempotent (see ``_CONFIGURED`` flag), so a
+    # late call from the parent's lifespan stays safe.
+    configure_tracing(settings)
     proc.userdata[_VAD_USERDATA_KEY] = silero.VAD.load(
         # silero takes seconds; we keep the ms-shaped env var to match the
         # §C.2 latency-budget knobs that already live in ``Settings``.
@@ -313,17 +328,6 @@ async def entrypoint(ctx: JobContext) -> None:
         pace=float(scenario.default_pace),
     )
 
-    # 4.3 stub: returns the placeholder Hinglish system prompt with a
-    # deterministic content hash. Phase 7.1 swaps the body for the
-    # disk-backed + hashed loader; the call site stays identical.
-    prompt = await _PROMPTS.load(scenario_id)
-    _log.info(
-        "agent.prompt.loaded",
-        scenario_id=scenario_id,
-        prompt_hash=prompt.hash,
-        prompt_chars=len(prompt.content),
-    )
-
     # -------------------------------------------------------------------
     # Stage 4.4 — per-turn persistence wiring.
     #
@@ -335,6 +339,27 @@ async def entrypoint(ctx: JobContext) -> None:
     # -------------------------------------------------------------------
     pool = await bootstrap_pool(settings)
     bootstrap_storage(settings)
+
+    # Phase 7.1: walk ``agent/prompts/*.md``, sha256-hash each, UPSERT into
+    # ``prompt_versions``. The bootstrap is a no-op as far as row count
+    # goes when the on-disk content is unchanged; editing a file then
+    # restarting writes a new (hash, scenario_id) row while the previous
+    # one stays addressable via FK so prior conversations keep resolving
+    # their pinned prompt.
+    prompts_repo = PgPromptsRepo(pool)
+    prompt_registry = PromptRegistry(
+        prompts_dir=DEFAULT_PROMPTS_DIR,
+        prompts=prompts_repo,
+    )
+    await prompt_registry.bootstrap()
+
+    prompt = await prompt_registry.load(scenario_id)
+    _log.info(
+        "agent.prompt.loaded",
+        scenario_id=scenario_id,
+        prompt_hash=prompt.hash,
+        prompt_chars=len(prompt.content),
+    )
 
     conversation = await _create_conversation_row(
         pool=pool,
@@ -382,6 +407,8 @@ async def entrypoint(ctx: JobContext) -> None:
         temperature=settings.ollama_temperature,
         top_p=settings.ollama_top_p,
         total_turn_budget_ms=settings.total_turn_budget_ms,
+        stt_rate_inr_per_min=settings.sarvam_stt_rate_inr_per_min,
+        tts_rate_inr_per_1k_chars=settings.sarvam_tts_rate_inr_per_1k_chars,
     )
 
     audio_capture = PerTurnAudioCapture()
@@ -397,10 +424,17 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.log_context_fields["agent_id"] = id(agent)
     ctx.log_context_fields["session_id"] = id(session)
 
+    # Phase 5.6.a — broadcast user / assistant text on the LiveKit data
+    # channel so the web ``TranscriptLive`` pane updates within ~100 ms
+    # of each side completing. Fire-and-forget; a failed publish logs
+    # but does not feed back into the persistence path.
+    transcript_publisher = TranscriptPublisher(ctx.room)
+
     binding: SessionBinding = bind_session(
         session,
         persister,
         audio_capture=audio_capture,
+        transcript_publisher=transcript_publisher,
     )
     _log.info(
         "agent.persistence.bound",
@@ -426,6 +460,10 @@ async def entrypoint(ctx: JobContext) -> None:
         await llm_wrapper.aclose()
         shutdown_storage()
         await shutdown_pool()
+        # Flush any unexported spans before the worker child exits. No-op
+        # when tracing was never configured (the default provider has no
+        # ``shutdown``); see :func:`app.observability.shutdown_tracing`.
+        shutdown_tracing()
 
     ctx.add_shutdown_callback(_drain)
 
@@ -456,28 +494,13 @@ async def _create_conversation_row(
 ) -> Conversation:
     """Insert the ``conversations`` row that owns this session's turns.
 
-    The prompt registry (Stage 4.3 stub) does NOT upsert ``prompt_versions``
-    — that lands in Phase 7.1. For Stage 4.4 we defensively insert the
-    placeholder prompt here so the §D FK ``conversations.prompt_version``
-    REFERENCES ``prompt_versions(hash)`` resolves. The ``ON CONFLICT
-    (hash) DO NOTHING`` makes this idempotent across jobs that share the
-    same prompt hash.
+    The §D FK ``conversations.prompt_version`` REFERENCES
+    ``prompt_versions(hash)`` is satisfied by :class:`PromptRegistry` —
+    the entrypoint runs ``await registry.bootstrap()`` immediately before
+    calling this helper, which UPSERTs the on-disk prompt for every
+    scenario. Passing the resolved ``prompt_hash`` through here keeps
+    that ordering explicit (the helper never invents a hash of its own).
     """
-    async with pool.acquire() as conn:
-        # Defensive FK target — Phase 7.1 will replace this with the
-        # real ``PgPromptsRepo.upsert`` call. Keeping the upsert here
-        # ensures Stage 4.4's manual-smoke does not blow up on an
-        # ``IntegrityError`` from the FK before the registry lands.
-        prompt = await _PROMPTS.load(scenario_id)
-        await conn.execute(
-            "INSERT INTO prompt_versions (hash, scenario_id, content) "
-            "VALUES ($1, $2, $3) "
-            "ON CONFLICT (hash) DO NOTHING",
-            prompt.hash,
-            scenario_id,
-            prompt.content,
-        )
-
     repo = PgConversationsRepo(pool)
     return await repo.create(
         Conversation(
@@ -511,6 +534,11 @@ def main() -> None:
         env=settings.callidate_env,
         service="agent",
     )
+    # Tracing init must precede ``_start_admin_http_thread`` so the FastAPI
+    # instrumentation patches the app factory before the first request lands.
+    # The call is a no-op when ``OTEL_ENABLED=false`` (the default), so the
+    # boot path is unconditional.
+    configure_tracing(settings)
     _log.info(
         "agent.boot",
         version=__version__,
@@ -532,6 +560,14 @@ def main() -> None:
             ws_url=settings.livekit_url,
             api_key=settings.livekit_api_key.get_secret_value(),
             api_secret=settings.livekit_api_secret.get_secret_value(),
+            # Dev-machine cold-spawn of a child process takes ~5 s just to
+            # import ``app.main`` (pydantic + livekit-agents + asyncpg +
+            # structlog), then prewarm Silero, then IPC-ACK the parent.
+            # LiveKit's default 10 s timeout was being missed on a loaded
+            # Mac (Docker + pnpm dev + Ollama all contending), killing the
+            # child with SIGUSR1 before it could even register. 30 s gives
+            # cold spawns generous headroom without hiding a real hang.
+            initialize_process_timeout=30.0,
         )
     )
 

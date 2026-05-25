@@ -40,9 +40,18 @@ from livekit.agents import WorkerOptions
 
 from app import main as main_mod
 from app.config import get_settings
-from app.services.prompt_registry import PROMPT_PLACEHOLDER_CONTENT
+from app.domain.models import PromptVersion
 from app.services.scenarios_catalog import DEFAULT_SCENARIO_ID
 from tests.conftest import REQUIRED_SECRETS
+
+# Deterministic content the fake :class:`PromptRegistry` returns in every
+# entrypoint test. The exact bytes don't matter to the unit suite — what
+# matters is that ``Agent(instructions=…)`` receives whatever the registry
+# loaded for the resolved scenario. Phase 7.1+ real prompts live under
+# ``agent/prompts/`` and are exercised by the integration test that
+# bootstraps the registry against a hermetic tmp directory.
+_FAKE_PROMPT_CONTENT = "fake-prompt-content"
+_FAKE_PROMPT_HASH = "f" * 64
 
 
 @pytest.fixture
@@ -498,6 +507,42 @@ def _install_pipeline_fakes(
     monkeypatch.setattr("app.main.PgEventsRepo", _capture("events_repo"))
     monkeypatch.setattr("app.main.PgModelRunsRepo", _capture("model_runs_repo"))
     monkeypatch.setattr("app.main.PgFailedTurnsRepo", _capture("failed_turns_repo"))
+    monkeypatch.setattr("app.main.PgPromptsRepo", _capture("prompts_repo"))
+
+    # ---- Phase 7.1 prompt registry -------------------------------------------
+    # The real registry walks ``agent/prompts/*.md`` and UPSERTs into
+    # ``prompt_versions`` — neither path is in scope for a unit test. The
+    # fake records its constructor args (so we can pin that the entrypoint
+    # passed the on-disk prompts dir + the asyncpg-backed repo) and
+    # returns a deterministic :class:`PromptVersion` from ``load`` so the
+    # downstream ``Agent(instructions=…)`` assertion has something stable
+    # to match against.
+    class _FakePromptRegistry:
+        def __init__(self, *, prompts_dir: Any, prompts: Any) -> None:
+            captured["prompt_registry_args"] = {
+                "prompts_dir": prompts_dir,
+                "prompts": prompts,
+            }
+            self.bootstrap_called = False
+
+        async def bootstrap(self) -> None:
+            self.bootstrap_called = True
+            captured["prompt_registry_bootstrapped"] = True
+
+        async def load(self, scenario_id: str) -> PromptVersion:
+            captured["prompt_registry_loaded_scenario"] = scenario_id
+            return PromptVersion(
+                hash=_FAKE_PROMPT_HASH,
+                scenario_id=scenario_id,
+                content=_FAKE_PROMPT_CONTENT,
+            )
+
+    def _fake_registry_factory(**kwargs: Any) -> _FakePromptRegistry:
+        registry = _FakePromptRegistry(**kwargs)
+        captured["prompt_registry"] = registry
+        return registry
+
+    monkeypatch.setattr("app.main.PromptRegistry", _fake_registry_factory)
 
     # The fake repo's ``create`` is patched once we know the convo dataclass.
     async def _fake_repo_create(conv: Any) -> Any:
@@ -750,15 +795,18 @@ async def test_entrypoint_starts_session_with_agent_and_room(
 
 
 @pytest.mark.asyncio
-async def test_entrypoint_seeds_agent_with_placeholder_prompt_content(
+async def test_entrypoint_seeds_agent_with_registry_prompt_content(
     valid_env: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The 4.3 stub's Hinglish-discipline prompt reaches ``Agent(instructions=…)``.
+    """Whatever :class:`PromptRegistry` loads for the scenario reaches ``Agent``.
 
-    The stub is replaced by Phase 7.1; pinning the exact placeholder
-    text here turns that swap into a deliberate test diff rather than
-    a silent prompt change.
+    The registry is the single source of truth for the system prompt; a
+    refactor that bypasses it (e.g. inlines a literal) would silently
+    detach the agent from ``prompt_versions`` and break the §D
+    ``conversations.prompt_version`` audit trail. Pinning the path via
+    the fake registry's ``load`` return turns that regression into a
+    failing assertion.
     """
     captured = _install_pipeline_fakes(monkeypatch)
 
@@ -766,7 +814,9 @@ async def test_entrypoint_seeds_agent_with_placeholder_prompt_content(
     await main_mod.entrypoint(ctx)  # type: ignore[arg-type]
 
     agent_kwargs = captured["agent_kwargs"]
-    assert agent_kwargs["instructions"] == PROMPT_PLACEHOLDER_CONTENT
+    assert agent_kwargs["instructions"] == _FAKE_PROMPT_CONTENT
+    assert captured["prompt_registry_bootstrapped"] is True
+    assert captured["prompt_registry_loaded_scenario"] == DEFAULT_SCENARIO_ID
 
 
 @pytest.mark.asyncio
@@ -904,3 +954,29 @@ async def test_entrypoint_binds_session_with_audio_capture(
     # The audio_capture kwarg must be the captured PerTurnAudioCapture
     # instance — the wiring layer needs it to push WAV bytes at turn end.
     assert bind_call["audio_capture"] is captured["audio_capture"]
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_wires_transcript_publisher_for_session(
+    valid_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``bind_session`` receives a TranscriptPublisher bound to ctx.room.
+
+    Phase 5.6.a: the live-transcript broadcast must be wired off the same
+    room the AgentSession is started in, so the web client subscribes to
+    a data channel the agent is actually publishing on. A refactor that
+    forgets to pass ``transcript_publisher`` would silently regress the
+    transcript pane back to "empty during the entire call".
+    """
+    captured = _install_pipeline_fakes(monkeypatch)
+
+    ctx = _FakeJobContext()
+    await main_mod.entrypoint(ctx)  # type: ignore[arg-type]
+
+    bind_call = captured["bind_session_call"]
+    publisher = bind_call.get("transcript_publisher")
+    assert publisher is not None
+    # The publisher must hold a reference to the same room the entrypoint
+    # joined — otherwise ``publish_data`` would target a different room.
+    assert publisher._room is ctx.room  # noqa: SLF001 — test reaches into the slot

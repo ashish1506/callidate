@@ -1,0 +1,537 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Per-turn latency breakdown — STT, LLM TTFT/Total, TTS TTFB/Total, and a TTFA proxy. Source spans: name=\"turn\" with callidate.* attributes (LATENCY_BUDGET.md §9). Refreshes every 5 s; aim for the green band on each stat to keep turn latency under the §3 budget.",
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": true,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Tempo Explore (raw search)",
+      "tooltip": "Open the Tempo Explore pane with a TraceQL search for callidate-agent turn spans.",
+      "type": "link",
+      "url": "/explore?left=%7B%22datasource%22%3A%22tempo%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22datasource%22%3A%7B%22type%22%3A%22tempo%22%2C%22uid%22%3A%22tempo%22%7D%2C%22queryType%22%3A%22traceql%22%2C%22query%22%3A%22%7B%20resource.service.name%20%3D%20%5C%22callidate-agent%5C%22%20%26%26%20name%20%3D%20%5C%22turn%5C%22%20%7D%22%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-30m%22%2C%22to%22%3A%22now%22%7D%7D"
+    }
+  ],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "panels": [],
+      "title": "Latest turn",
+      "type": "row"
+    },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "STT",
+      "description": "Sarvam Saaras transcription duration. Target ≤ 200 ms (LATENCY_BUDGET §3).",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.stt.latency_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 200 },
+              { "color": "red", "value": 400 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/.*stt.latency_ms.*/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "showPercentChange": false,
+        "percentChangeColorMode": "standard"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "LLM TTFT",
+      "description": "Ollama time-to-first-token. Target ≤ 400 ms; the moment after which TTS can start streaming audio.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.llm.ttft_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 400 },
+              { "color": "red", "value": 800 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/.*llm.ttft_ms.*/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "LLM total",
+      "description": "Ollama end-to-end response time (last token). Drives turn duration but not TTFA — TTS starts streaming after the first sentence boundary.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.llm.latency_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1500 },
+              { "color": "red", "value": 3000 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/.*llm.latency_ms.*/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "TTS TTFB",
+      "description": "Sarvam Bulbul time-to-first-byte (first audio chunk). Target ≤ 200 ms.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.tts.ttfb_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 200 },
+              { "color": "red", "value": 400 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/.*tts.ttfb_ms.*/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "TTS total",
+      "description": "Sarvam Bulbul end-to-end (last chunk). Tracks total speech length, not TTFA.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.tts.latency_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 500 },
+              { "color": "red", "value": 1000 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/.*tts.latency_ms.*/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "TTFA proxy",
+      "description": "STT + LLM TTFT + TTS TTFB. Approximates the perceived 'time-to-first-audio' — what the candidate actually feels. Real TTFA span lands in LATENCY_BUDGET §P0.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.stt.latency_ms, span.callidate.llm.ttft_ms, span.callidate.tts.ttfb_ms)",
+          "limit": 1,
+          "tableType": "spans"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "_stt_plus_ttft",
+            "mode": "binary",
+            "binary": {
+              "left": "callidate.stt.latency_ms",
+              "operator": "+",
+              "right": "callidate.llm.ttft_ms"
+            },
+            "replaceFields": false
+          }
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "ttfa_proxy_ms",
+            "mode": "binary",
+            "binary": {
+              "left": "_stt_plus_ttft",
+              "operator": "+",
+              "right": "callidate.tts.ttfb_ms"
+            },
+            "replaceFields": false
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1200 },
+              { "color": "red", "value": 2000 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": ["lastNotNull"],
+          "fields": "/ttfa_proxy_ms/"
+        },
+        "textMode": "value",
+        "wideLayout": true,
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 },
+      "id": 200,
+      "panels": [],
+      "title": "Recent turns",
+      "type": "row"
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Recent turns (newest first)",
+      "description": "One row per turn span. Click a Trace ID to jump to the flamegraph.",
+      "datasource": { "type": "tempo", "uid": "tempo" },
+      "gridPos": { "h": 16, "w": 24, "x": 0, "y": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "tempo", "uid": "tempo" },
+          "queryType": "traceql",
+          "query": "{ resource.service.name = \"callidate-agent\" && name = \"turn\" } | select(span.callidate.conversation_id, span.callidate.turn_index, span.callidate.stt.latency_ms, span.callidate.llm.ttft_ms, span.callidate.llm.latency_ms, span.callidate.tts.ttfb_ms, span.callidate.tts.latency_ms)",
+          "limit": 50,
+          "tableType": "spans"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "_stt_plus_ttft",
+            "mode": "binary",
+            "binary": {
+              "left": "callidate.stt.latency_ms",
+              "operator": "+",
+              "right": "callidate.llm.ttft_ms"
+            },
+            "replaceFields": false
+          }
+        },
+        {
+          "id": "calculateField",
+          "options": {
+            "alias": "ttfa_proxy_ms",
+            "mode": "binary",
+            "binary": {
+              "left": "_stt_plus_ttft",
+              "operator": "+",
+              "right": "callidate.tts.ttfb_ms"
+            },
+            "replaceFields": false
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Trace service": true,
+              "traceService": true,
+              "Trace name": true,
+              "traceName": true,
+              "Span ID": true,
+              "spanID": true,
+              "service.name": true,
+              "_stt_plus_ttft": true
+            },
+            "indexByName": {},
+            "renameByName": {
+              "Start time": "Time",
+              "startTime": "Time",
+              "Span name": "Span",
+              "spanName": "Span",
+              "Duration": "Span duration",
+              "callidate.conversation_id": "Conversation",
+              "callidate.turn_index": "Turn #",
+              "callidate.stt.latency_ms": "STT",
+              "callidate.llm.ttft_ms": "LLM TTFT",
+              "callidate.llm.latency_ms": "LLM total",
+              "callidate.tts.ttfb_ms": "TTS TTFB",
+              "callidate.tts.latency_ms": "TTS total",
+              "ttfa_proxy_ms": "TTFA (proxy)"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": { "type": "auto" },
+            "inspect": false
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "STT" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 200 },
+                { "color": "red", "value": 400 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "LLM TTFT" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 400 },
+                { "color": "red", "value": 800 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "LLM total" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 1500 },
+                { "color": "red", "value": 3000 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "TTS TTFB" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 200 },
+                { "color": "red", "value": 400 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "TTS total" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 500 },
+                { "color": "red", "value": 1000 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "TTFA (proxy)" },
+            "properties": [
+              { "id": "unit", "value": "ms" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 1200 },
+                { "color": "red", "value": 2000 }
+              ]}}
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Span duration" },
+            "properties": [
+              { "id": "unit", "value": "ns" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": { "show": false, "reducer": ["sum"], "fields": "" },
+        "sortBy": [{ "displayName": "Time", "desc": true }]
+      }
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["callidate", "latency", "tempo"],
+  "templating": { "list": [] },
+  "time": { "from": "now-30m", "to": "now" },
+  "timepicker": {
+    "refresh_intervals": ["5s", "10s", "30s", "1m", "5m", "15m"]
+  },
+  "timezone": "browser",
+  "title": "Callidate — Turn Latency",
+  "uid": "callidate-turn-latency",
+  "version": 1,
+  "weekStart": ""
+}

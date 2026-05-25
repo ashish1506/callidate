@@ -21,18 +21,30 @@ documents under `Docs index` below are normative.
 
 ---
 
-## Quick start (3 commands)
+## Quick start
 
-> Prerequisites: macOS, [OrbStack](https://orbstack.dev/) (or Docker Desktop),
-> [Ollama](https://ollama.com/), [`pre-commit`](https://pre-commit.com/) (≥ 4.0),
+> Prerequisites: macOS (Apple Silicon, ≥ 16 GB unified memory),
+> [OrbStack](https://orbstack.dev/) (or Docker Desktop),
+> [`pre-commit`](https://pre-commit.com/) (≥ 4.0),
 > [`gitleaks`](https://gitleaks.io/), Node 22+ with Corepack, `make`, `git`.
-> Detailed setup lives in the RUNBOOK (see Docs index).
+> Ollama runs **natively** on the host Mac (Metal GPU); the dockerized
+> services talk to it via `host.docker.internal:11434`. Detailed setup lives
+> in the RUNBOOK (see Docs index).
 
 ```bash
-cp .env.dev .env.dev.local      # 1. fill in SARVAM_API_KEY + LIVEKIT secrets
-make up                          # 2. boot postgres, minio, livekit, agent, web
-open http://localhost:3000       # 3. pick a scenario, start talking
+# Fill SARVAM_API_KEY + LIVEKIT secrets in .env (single file at repo root)
+
+brew install ollama              # 1. install the LLM runtime (idempotent)
+ollama serve &                   # 2. start daemon on http://127.0.0.1:11434
+make pull-model                  # 3. pull gemma4:e4b (~9.6 GB, one-time)
+make up                          # 4. boot postgres, minio, livekit, agent, web
+make warmup                      # 5. keep the model resident (10 min TTL)
+open http://localhost:3000       # 6. pick a scenario, start talking
 ```
+
+On a 16 GB Mac under memory pressure, run `bash agent/scripts/pull_gemma.sh
+--small` instead of step 3 to use the lighter `gemma4:e2b` (~7.2 GB) — see
+[`BIBLE.md`](./BIBLE.md) §I Risk 3.
 
 `make help` lists every workspace target. `make verify-phase-0` (and the other
 `verify-phase-*` targets) runs the gate check for that phase.

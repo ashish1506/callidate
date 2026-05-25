@@ -1,0 +1,220 @@
+# =============================================================================
+# Callidate — security workflow  (Phase 0.5 / BIBLE §C.4 supply-chain gates)
+#
+# Hard gate vs. warning posture in Phase 0:
+#   - `gitleaks` is a HARD gate: secret leakage is unconditionally blocking.
+#   - `pip-audit`, `pnpm-audit`, `trivy-image` are WARNINGS — they report
+#     findings but do not fail the workflow. Phase 8 (BIBLE §F) flips these
+#     to hard gates once we've handled the existing baseline of advisories.
+#   - `actionlint` is a HARD gate: a broken workflow would silently mask
+#     every other CI signal.
+#
+# Canonical path:           infra/ci/github/security.yml    (BIBLE §E)
+# GitHub discovery path:    .github/workflows/security.yml  (symlink → here)
+# =============================================================================
+
+name: security
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # gitleaks — server-side mirror of the pre-commit hook (BIBLE §C.4).
+  # Config + allow-list live in `.gitleaks.toml` (ADR-0001).
+  # HARD GATE: must stay clean to merge.
+  # ---------------------------------------------------------------------------
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the scanner sees every commit on the PR, not just
+          # the merge-into-base diff.
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        with:
+          # The v2 action wraps its own default CLI invocation; passing
+          # `args:` documents the intent (mirror verify-phase-0.sh) and
+          # ensures any future action version that surfaces a passthrough
+          # picks up the right flags.
+          args: detect --no-banner --redact
+        env:
+          # Required by the action so it can post check-run summaries.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Pin to the repo config (gitleaks-action otherwise probes a few
+          # default paths; explicit is safer).
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  # ---------------------------------------------------------------------------
+  # pip-audit — CVE scan against agent/uv.lock. uv.lock isn't a pip-audit-
+  # native format, so we export to requirements.txt first via `uv export`.
+  # WARNING-ONLY in Phase 0; promoted to hard gate in Phase 8.
+  # ---------------------------------------------------------------------------
+  pip-audit:
+    name: pip-audit (warning-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect agent lock file
+        id: detect
+        run: |
+          if [ -f agent/uv.lock ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=pip-audit skipped::No agent/uv.lock yet — pip-audit starts running once Phase 2.1 lands."
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        if: steps.detect.outputs.present == 'true'
+        uses: astral-sh/setup-uv@v3
+
+      - name: Export requirements from uv.lock
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        # `--no-dev` excludes test-only deps from the CVE surface; `--no-hashes`
+        # because pip-audit reads the dependency tree from names+versions
+        # rather than wheels.
+        run: uv export --frozen --no-dev --no-hashes --output-file requirements.txt
+
+      - name: Run pip-audit
+        if: steps.detect.outputs.present == 'true'
+        uses: pypa/gh-action-pip-audit@v1.1.0
+        with:
+          inputs: agent/requirements.txt
+
+  # ---------------------------------------------------------------------------
+  # pnpm-audit — Node CVE scan. WARNING-ONLY in Phase 0.
+  # `--prod` excludes devDependencies from the audited surface; we accept
+  # build-time dev advisories as a known posture and reassess in Phase 8.
+  # ---------------------------------------------------------------------------
+  pnpm-audit:
+    name: pnpm audit (warning-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect web lock file
+        id: detect
+        run: |
+          if [ -f web/pnpm-lock.yaml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=pnpm-audit skipped::No web/pnpm-lock.yaml yet — pnpm audit starts running once Phase 5.1 lands."
+          fi
+
+      - name: Set up pnpm
+        if: steps.detect.outputs.present == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: "9"
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: pnpm install
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        # `--ignore-scripts` avoids executing any postinstall scripts during
+        # an audit-only run — we want the resolved graph, not a working
+        # build environment.
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: pnpm audit --prod
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm audit --prod
+
+  # ---------------------------------------------------------------------------
+  # trivy-image — container vulnerability scan. PLACEHOLDER until Phase 2.1
+  # (agent/Dockerfile) and Phase 5.1 (web/Dockerfile) build real images.
+  # Wired here so the security surface is visible from day one and so a
+  # future PR can light up the real scan without restructuring CI.
+  # WARNING-ONLY (continue-on-error) when it does run.
+  # ---------------------------------------------------------------------------
+  trivy-image:
+    name: trivy (warning-only, placeholder until Phase 2.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Placeholder until image build lands
+        run: |
+          if [ -f agent/Dockerfile ] || [ -f web/Dockerfile ]; then
+            echo "::notice title=trivy-image::Dockerfile present — image build + trivy scan to be implemented in Phase 2.1 (agent) and Phase 5.1 (web)."
+          else
+            echo "::notice title=trivy-image::No Dockerfile present — placeholder until Phase 2.1."
+          fi
+          # Real scan body lands together with the first image build. Until
+          # then this job exists to (a) reserve the name on the required-
+          # checks list and (b) make the continue-on-error contract explicit.
+          exit 0
+
+  # ---------------------------------------------------------------------------
+  # actionlint — validate the workflow YAMLs themselves. Lints both the
+  # canonical sources (infra/ci/github/) and the .github/workflows/ symlinks;
+  # they should resolve to identical content but linting both catches the
+  # rare drift where the symlink is replaced with a stale copy.
+  # HARD GATE: a malformed workflow would silently break the rest of CI.
+  # ---------------------------------------------------------------------------
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install actionlint
+        id: install
+        # Pinned download script per the official install instructions
+        # (rhysd/actionlint). `1.7.4` matches the version expected locally.
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.4/scripts/download-actionlint.bash) 1.7.4
+          echo "exe=$(pwd)/actionlint" >> "$GITHUB_OUTPUT"
+          ./actionlint -version
+
+      - name: Lint workflow YAMLs
+        run: |
+          # Collect workflow files from both the canonical and discovery
+          # locations. `find` is safer than glob expansion when one of the
+          # directories ever ends up empty.
+          mapfile -t files < <(find .github/workflows infra/ci/github -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No workflow YAMLs found under .github/workflows or infra/ci/github."
+            exit 1
+          fi
+          printf 'Linting:\n'
+          printf '  - %s\n' "${files[@]}"
+          ${{ steps.install.outputs.exe }} -color "${files[@]}"

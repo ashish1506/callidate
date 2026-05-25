@@ -1,0 +1,313 @@
+# =============================================================================
+# Callidate — CI workflow  (Phase 0.5 / BIBLE §C.4, §C.7, §F Phase 0.5)
+#
+# Triggers on every push and pull_request. Each job is gated on whether its
+# target tree is populated yet (agent/uv.lock, web/pnpm-lock.yaml, …) so the
+# workflow stays green from Phase 0.5 through Phase 9 without per-phase
+# rewrites — jobs no-op until the artifacts they need exist on disk.
+#
+# Canonical path:           infra/ci/github/ci.yml          (BIBLE §E)
+# GitHub discovery path:    .github/workflows/ci.yml        (symlink → here)
+#
+# References:
+#   - BIBLE §C.4 — security baseline (lint, type, tests as gates)
+#   - BIBLE §C.7 — testing pyramid (unit, integration, contract)
+#   - BIBLE §F Phase 0.5 — this stage
+# =============================================================================
+
+name: ci
+
+on:
+  push:
+  pull_request:
+
+# Cancel in-flight runs on the same ref when a newer push arrives — keeps the
+# Actions queue from blocking on superseded commits.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least-privilege default token. Individual jobs can elevate if ever needed.
+permissions:
+  contents: read
+
+# Tool versions are pinned here so a single edit updates every job. Phase 0.5
+# uses single-cell matrices (Ubuntu, py3.13, node22, pnpm9) per BIBLE §E and
+# package.json engines; broaden these later if/when the runtime matrix grows.
+env:
+  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "22"
+  PNPM_VERSION: "9"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # lint-py — ruff lint + format check + mypy. Scoped to agent/.
+  # No-ops until Phase 2.1 lands agent/pyproject.toml + uv.lock.
+  # ---------------------------------------------------------------------------
+  lint-py:
+    name: lint (python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect agent project
+        id: detect
+        run: |
+          if [ -f agent/uv.lock ] && [ -f agent/pyproject.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=lint-py skipped::No agent/uv.lock yet — lint-py is a no-op until Phase 2.1."
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        if: steps.detect.outputs.present == 'true'
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: agent/uv.lock
+
+      - name: uv sync (agent)
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv sync --frozen
+
+      - name: ruff check
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv run ruff format --check .
+
+      - name: mypy app/
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv run mypy app/
+
+  # ---------------------------------------------------------------------------
+  # lint-web — eslint + typecheck. Scoped to web/.
+  # No-ops until Phase 5.1 lands web/package.json + pnpm-lock.yaml.
+  # ---------------------------------------------------------------------------
+  lint-web:
+    name: lint (web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect web project
+        id: detect
+        run: |
+          if [ -f web/package.json ] && [ -f web/pnpm-lock.yaml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=lint-web skipped::No web/pnpm-lock.yaml yet — lint-web is a no-op until Phase 5.1."
+          fi
+
+      - name: Set up pnpm
+        if: steps.detect.outputs.present == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: pnpm install
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm lint
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm lint
+
+      - name: pnpm typecheck
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm typecheck
+
+  # ---------------------------------------------------------------------------
+  # test-py — pytest against an ephemeral Postgres. Two layers:
+  #   1. `services:` block — host-mapped Postgres 16, reachable on :5432.
+  #   2. testcontainers fallback (BIBLE §C.7) — individual integration tests
+  #      may still spin their own ephemeral container when they need a fresh
+  #      schema; the `services:` instance covers the cheap-shared path.
+  # No-ops until Phase 2.4 lands the first tests.
+  # ---------------------------------------------------------------------------
+  test-py:
+    name: test (python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: callidate
+          POSTGRES_PASSWORD: callidate
+          POSTGRES_DB: callidate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U callidate"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      # Match the dev compose URL shape so test code reads the same key in
+      # CI and locally (BIBLE §C.3 — env contract).
+      POSTGRES_URL: postgresql://callidate:callidate@localhost:5432/callidate
+      CALLIDATE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect agent tests
+        id: detect
+        run: |
+          if [ -f agent/uv.lock ] && [ -d agent/tests ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=test-py skipped::No agent/tests/ yet — test-py is a no-op until Phase 2.4."
+          fi
+
+      - name: Set up Python
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        if: steps.detect.outputs.present == 'true'
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: agent/uv.lock
+
+      - name: uv sync (agent)
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv sync --frozen
+
+      - name: pytest
+        if: steps.detect.outputs.present == 'true'
+        working-directory: agent
+        run: uv run pytest -q
+
+  # ---------------------------------------------------------------------------
+  # test-web — vitest (or whatever web/package.json declares as `test`).
+  # No-ops until web/package.json defines a `test` script.
+  # ---------------------------------------------------------------------------
+  test-web:
+    name: test (web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect web test script
+        id: detect
+        run: |
+          if [ -f web/package.json ] && [ -f web/pnpm-lock.yaml ] \
+             && jq -e '.scripts.test' web/package.json >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=test-web skipped::No web test script yet — test-web is a no-op until Phase 5."
+          fi
+
+      - name: Set up pnpm
+        if: steps.detect.outputs.present == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.present == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: pnpm install
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm test
+        if: steps.detect.outputs.present == 'true'
+        working-directory: web
+        run: pnpm test
+
+  # ---------------------------------------------------------------------------
+  # precommit — single source of truth for "what counts as lint" (BIBLE §C.4).
+  # Runs the whole .pre-commit-config.yaml against every tracked file. The
+  # local hooks under `language: system` (eslint, prettier) shell out to
+  # pnpm in web/; we set up pnpm only when web/pnpm-lock.yaml exists, since
+  # pre-commit's own `files:` filters skip those hooks otherwise.
+  # ---------------------------------------------------------------------------
+  precommit:
+    name: pre-commit (all files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Set up pnpm
+        if: hashFiles('web/pnpm-lock.yaml') != ''
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        if: hashFiles('web/pnpm-lock.yaml') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web deps (needed by local eslint/prettier hooks)
+        if: hashFiles('web/pnpm-lock.yaml') != ''
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Install pre-commit
+        run: pip install pre-commit
+
+      # Cache the pre-commit hook environments (ruff, mypy, gitleaks, …) so
+      # repeated runs don't reinstall on every push.
+      - name: Cache pre-commit environments
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-
+
+      - name: pre-commit run --all-files
+        run: pre-commit run --all-files --show-diff-on-failure --color=always

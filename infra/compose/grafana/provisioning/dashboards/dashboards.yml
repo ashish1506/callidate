@@ -1,0 +1,27 @@
+# =============================================================================
+# Callidate — Grafana dashboard provisioning (LATENCY_BUDGET.md §9).
+#
+# Grafana scans every YAML under /etc/grafana/provisioning/dashboards/ at boot
+# and at the interval below, loading any *.json files found under `path`. The
+# compose service bind-mounts ../../grafana/provisioning to that location, so
+# editing the JSON on disk is reflected inside the container without a
+# restart (Grafana re-reads on `updateIntervalSeconds`).
+# =============================================================================
+
+apiVersion: 1
+
+providers:
+  - name: callidate
+    orgId: 1
+    folder: ''
+    type: file
+    disableDeletion: false
+    # 10 s pickup keeps the iteration loop tight when tuning the dashboard JSON
+    # against a live trace stream.
+    updateIntervalSeconds: 10
+    # Read-only in Grafana UI; edits go through git (the JSON is the source of
+    # truth, not the Grafana database).
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
+      foldersFromFilesStructure: false

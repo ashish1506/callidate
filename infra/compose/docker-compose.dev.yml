@@ -1,0 +1,103 @@
+# =============================================================================
+# Callidate — Compose DEV OVERLAY (Stage 1.1)
+#
+# Layers on top of docker-compose.yml:
+#   docker compose -f infra/compose/docker-compose.yml \
+#                  -f infra/compose/docker-compose.dev.yml up -d --wait
+#
+# What this overlay adds:
+#   - Host port mappings so the developer's browser at localhost:* can reach
+#     each service directly (BIBLE §B.1 local topology).
+#   - Bind-mounted source into agent and web for live reload.
+#   - `CALLIDATE_ENV=dev` set explicitly on agent + web.
+# =============================================================================
+
+services:
+  postgres:
+    ports:
+      - "5432:5432"
+    environment:
+      CALLIDATE_ENV: dev
+
+  minio:
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # MinIO console
+    environment:
+      CALLIDATE_ENV: dev
+
+  livekit:
+    ports:
+      - "7880:7880"        # HTTP/WebSocket signaling
+      - "7881:7881"        # RTC TCP
+      - "7882:7882/udp"    # RTC UDP
+    environment:
+      CALLIDATE_ENV: dev
+
+  agent:
+    environment:
+      CALLIDATE_ENV: dev
+      # Force line-buffered stdout/stderr. Without this, Python block-buffers
+      # writes to the Docker stdout pipe (8 KB blocks) — healthz logs trickle
+      # in fine, but anything sparser (LiveKit Agents job lifecycle, OTel
+      # tracing.* events, exceptions inside ``entrypoint``) gets stuck in the
+      # buffer for tens of minutes, which makes "agent worker left the room"
+      # impossible to debug from ``docker compose logs``. See LATENCY_BUDGET
+      # §9 incident notes.
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # Bind-mount source for live reload. The LiveKit CLI's `dev` subcommand
+      # watches the working directory and re-execs the worker on file change.
+      - ../../agent:/app
+    working_dir: /app
+    # Stage 4.1 (BIBLE §B.1, §L): boot the LiveKit Agents worker in dev mode.
+    # `main()` spawns the FastAPI admin port on a daemon thread before
+    # handing off to `cli.run_app`, so `/healthz`, `/readyz`, `/metrics` and
+    # the WebRTC worker share one process (BIBLE §K — `admin-port-thread`).
+    # We invoke `python` directly rather than `uv run python` because the
+    # runtime image deliberately omits the `uv` binary (BIBLE §C.4, §C.8 —
+    # the venv is baked at `/opt/venv` and first on PATH).
+    command: ["python", "-m", "app.main", "dev"]
+    healthcheck:
+      # Real probe now that `/healthz` answers 200 inside the container.
+      # Stage 1.1's base placeholder (`exit 0`) is overridden here so
+      # `make up --wait` flips agent → healthy only when the FastAPI
+      # process is past startup (BIBLE §C.5).
+      test: ["CMD-SHELL", "curl -fsS --max-time 2 http://localhost:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    ports:
+      - "8080:8080"   # FastAPI admin port (BIBLE §C.5)
+
+  web:
+    environment:
+      CALLIDATE_ENV: dev
+    volumes:
+      # Bind-mount source for live reload. Stage 5.1 will add `next dev`
+      # as the container's command and rely on the file watcher.
+      - ../../web:/app
+    working_dir: /app
+    ports:
+      - "3000:3000"   # Next.js dev server
+
+  # ---------------------------------------------------------------------------
+  # Tempo — dev overlay exposes the host ports so the developer can browse
+  # traces at http://localhost:3200 and (optionally) point a local Grafana
+  # at OTLP/HTTP on 4318. Activate with
+  # ``docker compose --profile observability ...``; the base file owns the
+  # service definition + volume.
+  # ---------------------------------------------------------------------------
+  tempo:
+    profiles: ["observability"]
+    ports:
+      - "3200:3200"   # Tempo HTTP API + Grafana datasource target
+      - "4318:4318"   # OTLP HTTP receiver (agent exporter target)
+
+  grafana:
+    profiles: ["observability"]
+    ports:
+      # Browse flamegraphs at http://localhost:3001 (port 3000 belongs to
+      # the Next.js dev server).
+      - "3001:3000"

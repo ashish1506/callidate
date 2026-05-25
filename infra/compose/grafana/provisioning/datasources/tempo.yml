@@ -1,0 +1,45 @@
+# =============================================================================
+# Callidate — Grafana datasource provisioning (LATENCY_BUDGET.md §9).
+#
+# Auto-wires Tempo as Grafana's default datasource on first boot. Grafana
+# reads every file under /etc/grafana/provisioning/datasources/*.yml at
+# start; this file is bind-mounted into that location by the compose
+# service definition in docker-compose.yml.
+#
+# Reachable in-network as ``http://tempo:3200`` (Tempo HTTP API). The
+# ``nodeGraph`` + ``serviceMap`` flags surface the relationship view that
+# makes the agent → asyncpg / httpx fan-out obvious without leaving the
+# trace pane.
+# =============================================================================
+
+apiVersion: 1
+
+datasources:
+  - name: Tempo
+    # Pin a stable UID so provisioned dashboards (see ../dashboards/json/*.json)
+    # can reference Tempo deterministically. Without this, Grafana generates a
+    # random UID on first boot and provisioned dashboards have to template-var
+    # their datasource — extra moving parts for no upside in a single-tenant
+    # dev stack.
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: true
+    editable: false
+    jsonData:
+      # Pull p50/p95/p99 from the histogram alongside the trace search so
+      # the LATENCY_BUDGET §3 targets can be eyeballed without leaving
+      # the Explore pane.
+      nodeGraph:
+        enabled: true
+      serviceMap:
+        datasourceUid: prometheus
+      tracesToLogs:
+        # Future hook for jumping trace → log lines once we ship Loki.
+        # Harmless when Loki isn't wired (Grafana just hides the button).
+        datasourceUid: loki
+        mappedTags:
+          - key: service.name
+        spanStartTimeShift: '-1m'
+        spanEndTimeShift: '1m'

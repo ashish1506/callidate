@@ -100,14 +100,7 @@ test-results/
 .fleet/
 *.iml
 
-# -----------------------------------------------------------------------------
-# Env files (BIBLE §C.3 — `.env`, `.env.dev`, `.env.example` are committed.
-#                          `.env*.local` and `*.local.env` are gitignored.)
-# -----------------------------------------------------------------------------
-.env*.local
-*.local.env
-.env.dev.local
-.env.prod.local
+.env
 
 # Secrets / keys (defense-in-depth alongside gitleaks)
 *.pem

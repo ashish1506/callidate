@@ -1,0 +1,34 @@
+# =============================================================================
+# Callidate web — .dockerignore. Keep the build context small.
+# =============================================================================
+**/node_modules
+**/.next
+**/out
+**/dist
+**/build
+**/coverage
+**/playwright-report
+**/test-results
+
+# VCS / editor
+.git
+.gitignore
+.vscode
+.idea
+
+# Local env
+.env*.local
+*.local
+
+# Logs / caches
+*.log
+.npm
+.cache
+.turbo
+.swc
+
+# Tests + docs not needed at runtime
+__tests__
+README.md
+AGENTS.md
+CLAUDE.md

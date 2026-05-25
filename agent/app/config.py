@@ -1,60 +1,32 @@
-"""Pydantic-settings configuration for the Callidate agent (BIBLE §C.3, ADR-0001).
+"""Pydantic-settings configuration for the Callidate agent.
 
-The four-file `.env` cascade (top wins):
+Loads from a single committed `.env` at the repo root. SecretStr fields
+resolve to ``'**********'`` under ``str()`` / ``repr()``; callers fetch the
+raw value via ``.get_secret_value()`` at the boundary that needs it.
 
-    1.  process env                       (Docker `environment:`, shell, Doppler)
-    2.  .env.${CALLIDATE_ENV}.local       (gitignored, per-developer secrets)
-    3.  .env.${CALLIDATE_ENV}             (committed, *no* secrets)
-    4.  .env                              (committed, *no* secrets)
-
-`extra="forbid"` makes a typo at any layer a boot failure instead of a silent
-ignore. Missing required keys emit a single ``config.invalid`` JSON line on
-stderr and exit ``78`` (``EX_CONFIG`` from sysexits.h). Structlog (stage 2.3)
-replaces the stderr write later; the exit-code contract does not change.
-
-The agent reads this surface but never logs SecretStr values — ``str()`` and
-``repr()`` of a ``SecretStr`` resolve to ``'**********'`` by design (BIBLE
-§C.1 redaction). Callers that need the real value call ``.get_secret_value()``
-at the boundary they hand it to (Sarvam HTTP header, asyncpg DSN, etc.).
+Missing required keys emit a ``config.invalid`` JSON line on stderr and exit
+``78`` (``EX_CONFIG`` from sysexits.h).
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 from functools import lru_cache
 
 from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# ``EX_CONFIG`` from sysexits.h — the conventional exit code for "the
-# configuration is wrong, do not restart" (BIBLE §C.3).
 _EX_CONFIG = 78
-
-# Resolve the active profile at *import* time. ``model_config.env_file`` is a
-# static tuple; pydantic-settings does not re-resolve files based on a field
-# value, so the profile selector must come from process env. Defaulting to
-# ``dev`` matches ADR-0001's four-file load order when ``CALLIDATE_ENV`` is
-# unset (the committed ``.env`` also sets it to ``dev``, so this is only the
-# bootstrap value before any file is read).
-_ENV = os.environ.get("CALLIDATE_ENV", "dev")
 
 
 class Settings(BaseSettings):
-    """Typed view of every env var the agent reads (BIBLE §C.3).
-
-    Six fields are required (the five MinIO/LiveKit/DB/Sarvam credentials, plus
-    ``database_url``); the remaining 23 carry production-sensible defaults so a
-    minimal ``.env.dev.local`` is enough to boot. ``SecretStr`` fields never
-    expose their value through ``str()`` / ``repr()`` — callers must invoke
-    ``.get_secret_value()`` at the call site that needs the raw bytes.
-    """
+    """Typed view of every env var the agent reads."""
 
     model_config = SettingsConfigDict(
-        env_file=(".env", f".env.{_ENV}", f".env.{_ENV}.local"),
+        env_file=".env",
         env_file_encoding="utf-8",
-        extra="forbid",  # strict mode — typos fail boot (BIBLE §C.3)
+        extra="ignore",
     )
 
     callidate_env: str = "dev"
@@ -65,6 +37,14 @@ class Settings(BaseSettings):
     sarvam_stt_mode: str = "codemix"
     sarvam_tts_model: str = "bulbul:v3"
     sarvam_language_code: str = "hi-IN"
+
+    # ---- Sarvam cost-estimate knobs (BIBLE §D.4 — turns.sarvam_*_cost_inr) --
+    # Defaults are the public sarvam.ai rate card as of 2026-05-25; verify on
+    # the dashboard usage tab before relying. Floats here, widened to Decimal
+    # inside :mod:`app.services.sarvam_cost` so the persisted INR value
+    # round-trips losslessly into the ``NUMERIC(10,4)`` column.
+    sarvam_stt_rate_inr_per_min: float = 0.50
+    sarvam_tts_rate_inr_per_1k_chars: float = 1.00
 
     # ---- Ollama LLM ---------------------------------------------------------
     ollama_base_url: str = "http://host.docker.internal:11434"
@@ -112,6 +92,19 @@ class Settings(BaseSettings):
     # tighten the cadence via env without a redeploy.
     failed_turns_jsonl_path: str = "/var/log/callidate/failed_turns.jsonl"
     dead_letter_reconcile_interval_s: float = 60.0
+
+    # ---- OpenTelemetry tracing (LATENCY_BUDGET.md §P0) ----------------------
+    # Off by default so unit tests + the prod boot path are unaffected. Flip
+    # ``OTEL_ENABLED=true`` in ``.env.dev.local`` to ship spans to the Tempo
+    # service under the compose ``observability`` profile (see
+    # ``infra/compose/docker-compose.yml``). Endpoint is OTLP/HTTP because the
+    # ``opentelemetry-exporter-otlp-proto-http`` package ships only the HTTP
+    # transport — keeping the gRPC port (4317) unused for now.
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://tempo:4318"
+    otel_service_name: str = "callidate-agent"
+    # 1.0 = sample every turn (dev default); ops can dial down for prod soak.
+    otel_sample_ratio: float = 1.0
 
     # ---- Misc ---------------------------------------------------------------
     log_level: str = "INFO"

@@ -1,0 +1,16 @@
+interactions:
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: '{"transcript":"namaste","request_id":"sr_test_hello_abc123","language_code":"hi-IN"}'
+    headers:
+      Content-Type:
+      - application/json
+    status:
+      code: 200
+      message: OK
+version: 1

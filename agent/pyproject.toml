@@ -1,0 +1,176 @@
+# =============================================================================
+# Callidate — agent package (Stage 2.1 lands the full runtime surface).
+#
+# This manifest is the authoritative per-package config for the Python agent.
+# Each dependency is annotated with the stage that introduced it so the file
+# reads as a chronological surface map of the codebase:
+#   Stage 1.2 — Alembic + async SQLAlchemy + asyncpg.
+#   Stage 1.3 — boto3 (MinIO/S3 client) + pytest + testcontainers (dev).
+#   Stage 2.1 — LiveKit Agents 1.5 + Sarvam/OpenAI plugins, FastAPI/uvicorn,
+#               pydantic + pydantic-settings, structlog, tenacity,
+#               prometheus-client, httpx, plus the full dev tooling (ruff,
+#               mypy, pytest-asyncio, pytest-recording for VCR contracts,
+#               testcontainers[postgres,minio]).
+#
+# Ruff + mypy configuration is inherited from the workspace `pyproject.toml`
+# at the repo root (BIBLE §C.7); do not duplicate those tables here.
+#
+# BIBLE refs: §C.4 (lockfile + container hardening), §C.7 (test pyramid),
+# §C.8 (multi-stage build inputs), §E (target package layout).
+# =============================================================================
+
+[project]
+name = "callidate-agent"
+version = "0.1.0"
+description = "Callidate — Hinglish HR voice-AI agent (LiveKit + Sarvam + Ollama)."
+requires-python = ">=3.13"
+# Intentional: no `readme` / `license` file refs here. The Docker build context
+# is `agent/`, so any `../README.md` / `../LICENSE` path is unreachable inside
+# the build and hatchling fails the wheel build (BIBLE §C.8). LICENSE is a
+# Phase 0.1 placeholder pending an ADR; the inline `Proprietary` token below
+# keeps the wheel metadata valid until that choice lands.
+license = "LicenseRef-Proprietary"
+authors = [{ name = "Callidate Team" }]
+
+dependencies = [
+  # ---------------------------------------------------------------------------
+  # Stage 2.1 — LiveKit Agents runtime (BIBLE §B.1).
+  #
+  # `[silero]` extra pulls the local-VAD model so we don't need a separate
+  # `livekit-plugins-silero` line (memory: VAD is Silero per locked stack).
+  # The 1.5.x line is the `Agent` + `AgentSession` API; the older
+  # `VoiceAssistant` class referenced in PROJECT_SPEC.md is gone (memory:
+  # callidate-tech-stack).
+  # ---------------------------------------------------------------------------
+  "livekit-agents[silero] ~=1.5.11",
+  # Sarvam STT (saaras:v3 codemix) + TTS (bulbul:v3); we wrap this plugin for
+  # observability rather than writing one from scratch (memory).
+  "livekit-plugins-sarvam ~=1.2",
+  # Ollama LLM via the OpenAI-compatible plugin pointed at /v1 (memory).
+  "livekit-plugins-openai ~=1.5",
+
+  # ---------------------------------------------------------------------------
+  # Stage 2.1 — FastAPI admin port (BIBLE §C.5 health/metrics, §C.9 routes).
+  # `uvicorn[standard]` adds the production HTTP loop (uvloop/httptools).
+  # ---------------------------------------------------------------------------
+  "fastapi ~=0.115",
+  "uvicorn[standard] ~=0.32",
+
+  # ---------------------------------------------------------------------------
+  # Stage 1.2 — Migrations toolchain (BIBLE §C.6). Alembic + async SQLAlchemy.
+  # asyncpg is the driver used by SQLAlchemy's `postgresql+asyncpg://` URL.
+  # ---------------------------------------------------------------------------
+  "asyncpg ~=0.30",
+  "sqlalchemy[asyncio] ~=2.0",
+  "alembic ~=1.14",
+
+  # ---------------------------------------------------------------------------
+  # Stage 2.1 — Settings, structured logs, retries, metrics (BIBLE §C.1–C.5).
+  # `pydantic-settings` reads .env files with the load order locked in §C.3.
+  # `structlog` is the JSON logger; `tenacity` wraps every external call with
+  # the timeout/retry/CB policy in §C.2; `prometheus-client` powers /metrics.
+  # ---------------------------------------------------------------------------
+  "pydantic ~=2.9",
+  "pydantic-settings ~=2.6",
+  "structlog ~=24.4",
+  "tenacity ~=9.0",
+  "prometheus-client ~=0.21",
+
+  # ---------------------------------------------------------------------------
+  # Stage 1.3 — Object storage (BIBLE §C.4 — bucket private from day one,
+  # signed URLs only). Stage 2.1 — generic HTTP client (Sarvam REST calls
+  # outside the plugin's surface area; Ollama /api/tags health probe in §C.5).
+  # ---------------------------------------------------------------------------
+  "boto3 ~=1.35",
+  "httpx ~=0.28",
+
+  # ---------------------------------------------------------------------------
+  # Distributed tracing (LATENCY_BUDGET.md §P0 — Time-to-First-Audio
+  # measurement). OpenTelemetry SDK + OTLP exporter ship spans to Tempo
+  # (compose profile ``observability``). All imports are lazy inside
+  # ``app.observability.tracing`` — the wheel still installs them, but a
+  # boot with ``OTEL_ENABLED=false`` (the default) never touches them.
+  #
+  # Auto-instrumentations cover the three external IO surfaces on the turn
+  # hot path: FastAPI for admin/health, asyncpg for the persistence flush,
+  # httpx for the Sarvam REST + Ollama OpenAI-compat client.
+  # ---------------------------------------------------------------------------
+  "opentelemetry-api ~=1.27",
+  "opentelemetry-sdk ~=1.27",
+  "opentelemetry-exporter-otlp-proto-http ~=1.27",
+  "opentelemetry-instrumentation-fastapi ~=0.48",
+  "opentelemetry-instrumentation-asyncpg ~=0.48",
+  "opentelemetry-instrumentation-httpx ~=0.48",
+]
+
+# -----------------------------------------------------------------------------
+# Dev tooling lives under PEP 621 optional-dependencies (`.[dev]`). Devs opt
+# in with `uv sync --extra dev`; the runtime Dockerfile passes
+# `--no-default-extras` so the production image stays slim (BIBLE §C.8).
+# Stage 2.x test/lint commands in the Makefile wire `--extra dev` once.
+# -----------------------------------------------------------------------------
+[project.optional-dependencies]
+dev = [
+  "pytest ~=8.3",
+  "pytest-asyncio ~=0.24",
+  # VCR cassettes for Sarvam/Ollama contract tests (BIBLE §C.7). CI runs
+  # with `--block-network` so cassette drift is loud.
+  "pytest-recording ~=0.13",
+  # respx — httpx transport mocking. Stage 2.7 uses it to stub Ollama's
+  # `/api/tags` for the `/readyz` integration test; later stages reach for
+  # it whenever a unit test needs to assert on the wire shape of a
+  # service-layer HTTP call without spinning up a fixture container.
+  "respx ~=0.22",
+  # Ephemeral Postgres + MinIO for integration tests.
+  "testcontainers[postgres,minio] ~=4.8",
+  "ruff ~=0.7",
+  "mypy ~=1.13",
+  # `mypy-extensions` provides the TypedDict / TypeVar helpers some plugins
+  # reach for at type-check time — explicit so the wheel resolves on 3.13.
+  "mypy-extensions ~=1.0",
+]
+
+# -----------------------------------------------------------------------------
+# Build system — hatchling builds a wheel that contains `app/`. Stage 2.1
+# flips the project from "venv-only" (`tool.uv.package = false`) to a real
+# importable package (BIBLE §E target layout), so `uv sync` can install the
+# project editable and `python -m app.main` resolves the CMD in the runtime
+# image (BIBLE §C.8).
+# -----------------------------------------------------------------------------
+[build-system]
+requires = ["hatchling >=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+# -----------------------------------------------------------------------------
+# uv — package config. `package = true` enables wheel build during `uv sync`
+# so the project is importable in the venv (Dockerfile CMD `python -m
+# app.main` depends on this).
+#
+# `required-environments` pins resolution to the four target platforms the
+# project supports: linux/{x86_64,aarch64} for the runtime container under
+# OrbStack and DO; darwin/{arm64,x86_64} for host devs on either Apple
+# Silicon or Intel. Without this, recent ML wheels (e.g. onnxruntime 1.26
+# pulled by `livekit-agents[silero]`) silently drop Intel-Mac support and
+# `cd agent && uv sync` fails on the developer's machine.
+# -----------------------------------------------------------------------------
+[tool.uv]
+package = true
+required-environments = [
+  "sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "sys_platform == 'linux' and platform_machine == 'aarch64'",
+  "sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+
+# -----------------------------------------------------------------------------
+# Pytest discovery + path config — keeps `from app.services.storage import …`
+# resolvable in `cd agent && uv run pytest` without forcing a src/ layout.
+# -----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+asyncio_mode = "auto"

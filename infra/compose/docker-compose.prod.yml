@@ -1,0 +1,79 @@
+# =============================================================================
+# Callidate — Compose PROD OVERLAY (Stage 1.1; hardened across Phase 8 / 9)
+#
+# Layers on top of docker-compose.yml:
+#   doppler run -- docker compose -f infra/compose/docker-compose.yml \
+#                                 -f infra/compose/docker-compose.prod.yml \
+#                                 up -d --wait
+#
+# What this overlay enforces:
+#   - NO host port mappings. The Caddy reverse proxy (added in Phase 9.2)
+#     is the only thing bound to 80/443; everything else stays on the
+#     internal compose network. (BIBLE §B.2 + §C.4.)
+#   - `restart: unless-stopped` on every long-lived service (already in base,
+#     re-asserted here as the intent for the prod profile).
+#   - `CALLIDATE_ENV=prod` on agent + web so the application profile selector
+#     is deterministic.
+#   - Required secret env vars are referenced via `${VAR:?...}` so compose
+#     fails fast at parse time if Doppler did not inject them (BIBLE §C.3 +
+#     ADR-0004).
+#
+# TODO Phase 8 (BIBLE §C.8): replace each `image:` tag below with the
+# SHA-digest form (`postgres@sha256:<digest>`, etc.). Phase 8 is also where
+# Trivy is flipped from warning-only to gating, so the digest pin and the
+# scan land in the same commit.
+# =============================================================================
+
+services:
+  postgres:
+    # TODO Phase 8: SHA-pin → image: postgres@sha256:<digest>
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER required in prod (set via Doppler — ADR-0004)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required in prod (set via Doppler — ADR-0004)}
+      POSTGRES_DB: ${POSTGRES_DB:-callidate}
+
+  minio:
+    # TODO Phase 8: SHA-pin → image: minio/minio@sha256:<digest>
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER required in prod (set via Doppler — ADR-0004)}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD required in prod (set via Doppler — ADR-0004)}
+
+  minio-init:
+    # TODO Phase 8: SHA-pin → image: minio/mc@sha256:<digest>
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+
+  livekit:
+    # TODO Phase 8: SHA-pin → image: livekit/livekit-server@sha256:<digest>
+    image: livekit/livekit-server:v1.12.0
+    restart: unless-stopped
+    # `--dev` is dropped — production must run with the full validation path
+    # (no /debug/pprof, no console formatter). `--bind 0.0.0.0` stays so the
+    # signalling port is reachable from sibling services on the compose
+    # network; Caddy is the only thing actually exposed to the public
+    # internet (BIBLE §B.2 + §C.4).
+    command: --bind 0.0.0.0
+    environment:
+      # `:?` form fails compose parse if Doppler hasn't injected the var,
+      # matching the POSTGRES_* + MINIO_* fail-fast pattern above (BIBLE
+      # §C.3 + ADR-0004). No dev-fallback keys reach prod by accident.
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY required in prod (set via Doppler — ADR-0004)}: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET required in prod (set via Doppler — ADR-0004)}"
+
+  agent:
+    # TODO Phase 8: replace with `build: ./agent` digest-pinned (Stage 2.1
+    # introduces the real Dockerfile and this swap happens then).
+    image: python:3.13-slim
+    restart: unless-stopped
+    environment:
+      CALLIDATE_ENV: prod
+
+  web:
+    # TODO Phase 8: replace with `build: ./web` digest-pinned (Stage 5.1
+    # introduces the real Dockerfile and this swap happens then).
+    image: node:22-alpine
+    restart: unless-stopped
+    environment:
+      CALLIDATE_ENV: prod

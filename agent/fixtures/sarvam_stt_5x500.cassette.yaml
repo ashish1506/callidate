@@ -1,0 +1,72 @@
+interactions:
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: 'Internal Server Error'
+    headers:
+      Content-Type:
+      - text/plain
+    status:
+      code: 500
+      message: Internal Server Error
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: 'Internal Server Error'
+    headers:
+      Content-Type:
+      - text/plain
+    status:
+      code: 500
+      message: Internal Server Error
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: 'Internal Server Error'
+    headers:
+      Content-Type:
+      - text/plain
+    status:
+      code: 500
+      message: Internal Server Error
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: 'Internal Server Error'
+    headers:
+      Content-Type:
+      - text/plain
+    status:
+      code: 500
+      message: Internal Server Error
+- request:
+    body: null
+    headers: {}
+    method: POST
+    uri: https://api.sarvam.ai/speech-to-text
+  response:
+    body:
+      string: 'Internal Server Error'
+    headers:
+      Content-Type:
+      - text/plain
+    status:
+      code: 500
+      message: Internal Server Error
+version: 1

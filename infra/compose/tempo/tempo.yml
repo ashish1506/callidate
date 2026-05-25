@@ -1,0 +1,44 @@
+# =============================================================================
+# Callidate — Tempo config (LATENCY_BUDGET.md §P0).
+#
+# Single-binary local-blocks setup: receiver listens for OTLP/HTTP on 4318,
+# trace blocks land in the ``tempo_data`` named volume, the HTTP API at
+# :3200 serves search + flamegraph queries.
+#
+# This is the dev profile only — the production overlay does not boot Tempo
+# until a separate ADR signs off on the storage footprint and retention.
+# =============================================================================
+
+server:
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        # HTTP receiver matches ``Settings.otel_endpoint = http://tempo:4318``.
+        # We intentionally do not enable the gRPC receiver here — the
+        # ``opentelemetry-exporter-otlp-proto-http`` dependency in
+        # ``agent/pyproject.toml`` does not bundle the gRPC stack, so a
+        # listener on 4317 would only invite confusion.
+        http:
+
+ingester:
+  # Aggressive flush windows so a dev session's traces are queryable within
+  # a few seconds of close. Defaults would hold them in-ingester for minutes
+  # before cutting a block — fine for prod, frustrating for "did my fix
+  # actually shave 200 ms?" iteration.
+  trace_idle_period: 10s
+  max_block_duration: 1m
+
+compactor:
+  compaction:
+    block_retention: 24h  # one dev day; cleared by ``compose down -v`` too.
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/blocks
+    wal:
+      path: /var/tempo/wal

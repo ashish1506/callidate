@@ -38,6 +38,12 @@ ignore = [
   "E501",  # line-length: ruff-format owns this
 ]
 
+[tool.ruff.lint.isort]
+# Tell isort which packages are first-party so they land in the local-imports
+# group below third-party. Without this `from app.services...` would be
+# mis-sorted into the third-party block.
+known-first-party = ["app"]
+
 [tool.ruff.lint.per-file-ignores]
 # Tests can use bare asserts, longer lines, and untyped fixtures.
 "agent/tests/**/*.py" = ["E501", "BLE001", "B011"]
@@ -76,3 +82,13 @@ exclude = [
 module = "agent.tests.*"
 disallow_untyped_defs = false
 warn_return_any = false
+
+[[tool.mypy.overrides]]
+# boto3 / botocore ship no py.typed marker — values come back as Any. Returns
+# we forward to callers are cast explicitly at the call site (see
+# `agent/app/services/storage.py`) so the `Any` doesn't escape the helper.
+# asyncpg is the same shape — no `py.typed`, and stage 2.4 references its
+# exception base (`asyncpg.PostgresError`) inside `app/errors.from_exception`
+# without ever consuming an `Any`-typed value from the library.
+module = ["boto3", "boto3.*", "botocore", "botocore.*", "asyncpg", "asyncpg.*"]
+ignore_missing_imports = true

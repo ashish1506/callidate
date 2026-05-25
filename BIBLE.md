@@ -357,6 +357,14 @@ CREATE TABLE turns (
     total_latency_ms      INT,
     sarvam_stt_request_id VARCHAR(128),
     sarvam_tts_request_id VARCHAR(128),
+    -- Sarvam cost-tracking (migration 0002_sarvam_cost). All four columns
+    -- are nullable: turns whose STT/TTS leg never ran (or pre-0002 rows)
+    -- stay NULL. Rates ride on Settings (sarvam_*_rate_inr_*); formula in
+    -- agent/app/services/sarvam_cost.py.
+    stt_audio_sec         NUMERIC(7,3),                      -- user-audio seconds billed by Saaras v3
+    tts_char_count        INT,                               -- chars sent to Bulbul v3
+    sarvam_stt_cost_inr   NUMERIC(10,4),                     -- stt_audio_sec/60 × rate_per_min
+    sarvam_tts_cost_inr   NUMERIC(10,4),                     -- tts_char_count/1000 × rate_per_1k
     include_in_training   BOOLEAN NOT NULL DEFAULT TRUE,
     created_at            TIMESTAMPTZ DEFAULT NOW(),
     updated_at            TIMESTAMPTZ DEFAULT NOW(),
@@ -981,6 +989,7 @@ For each external dependency: failure mode → detection → system response →
 - **Dead letter** — a row in `failed_turns` (or JSONL fallback) recording a turn that couldn't be processed/persisted. Never lost.
 - **Correlation ID** — UUIDv4 originated in the browser, propagated through web → agent → Sarvam, logged on every line.
 - **Codemix** — Sarvam Saaras v3 mode designed for Hindi-English mixed speech; matches our Hinglish target.
+- **admin-port-thread** — The FastAPI admin port (`/healthz`, `/readyz`, `/metrics` on :8080) runs on a dedicated daemon thread inside the LiveKit worker process. Chosen over an `asyncio.create_task(serve_http())` inside `entrypoint()` because LiveKit's default `JobExecutorType.PROCESS` spawns one child process per job — putting uvicorn in `entrypoint` would race for :8080 from job two onwards. The thread lives on the parent worker process only (spawn-mode multiprocessing carries no threads to children), owns its own asyncio loop via `asyncio.run(uvicorn.Server.serve())`, and is daemonised so a wedged uvicorn never blocks SIGTERM. Wired in Stage 4.1, `agent/app/main.py:_start_admin_http_thread`.
 
 ---
 

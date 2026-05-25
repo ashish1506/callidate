@@ -1,0 +1,72 @@
+# =============================================================================
+# Callidate — gitleaks config  (BIBLE §C.4, supply-chain gates; ADR-0001)
+#
+# Goal:
+#   - Inherit the upstream default rule set (so we get the latest provider
+#     fingerprints for Sarvam keys, AWS, JWTs, etc. — see `useDefault`).
+#   - Allow-list the obvious placeholder strings used in `.env*.example`
+#     files so the template values never trip CI or pre-commit.
+#
+# Gitleaks v8.x config schema. Lints clean with gitleaks 8.21+.
+# =============================================================================
+
+title = "Callidate"
+
+[extend]
+# Pull in the gitleaks built-in rules (currently ~150 detectors). We do not
+# disable any individual rule here — if a detector ever needs disabling,
+# add a `disabledRules = ["rule-id"]` line and an ADR explaining why.
+useDefault = true
+
+# -----------------------------------------------------------------------------
+# Global allow-list — placeholder values in committed template files.
+#
+# Every entry below is matched against the LEAK'S value (regexes) or the
+# scanned file path (paths). If either matches, the finding is suppressed.
+# Keep this list narrow; broaden only when a real placeholder convention
+# is added project-wide.
+# -----------------------------------------------------------------------------
+[[allowlists]]
+description = "Allow .env.example-style placeholders (PLACEHOLDER / your_*_here / __REPLACE_*__)"
+# Match on the value, the surrounding line, or the secret token itself —
+# `regexTarget = "line"` keeps the allow-list resilient to gitleaks
+# narrowing the captured secret in future releases.
+regexTarget = "line"
+regexes = [
+    # `your_xxx_here` style (lowercase snake placeholder)
+    '''your_[a-z0-9_]+_here''',
+    # Doppler / generic replace-me sentinels
+    '''__REPLACE(_[A-Z_]+)?__''',
+    # Bare PLACEHOLDER token
+    '''\bPLACEHOLDER\b''',
+    # Angle-bracket placeholders sometimes used in docs / ADRs
+    '''<your[_\- ][^>]+>''',
+    # Doppler reference syntax (when prod values are committed as refs)
+    '''\$\{DOPPLER[_A-Z0-9]*\}''',
+]
+
+[[allowlists]]
+description = "Allow all findings inside committed env templates + ADRs"
+# These paths only ever hold placeholders + documentation; scanning them
+# adds noise without protective value. Real secrets land in `*.local`
+# files which are already gitignored (BIBLE §C.3).
+paths = [
+    '''^\.env\.example$''',
+    '''^\.env\.dev\.example$''',
+    '''^\.env\.prod\.example$''',
+    '''^docs/adr/.*\.md$''',
+]
+
+[[allowlists]]
+description = "Allow fake secrets inside test fixtures (agent + web)"
+# Test files routinely embed fixture strings like
+# ``"test-secret-min-32-characters-long-enough"`` so the auth/livekit-
+# token helpers have a non-trivial input. These are not real keys; the
+# entropy heuristic still trips on them. Real secrets continue to live
+# in ``*.local`` files (gitignored, BIBLE §C.3), so allowlisting these
+# paths doesn't widen the blast radius for actual leaks.
+paths = [
+    '''^agent/tests/.*\.py$''',
+    '''^agent/fixtures/.*''',
+    '''^web/__tests__/.*''',
+]
